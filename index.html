@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HTML Racing</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #14181f; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+'use strict';
+
+/* ============================================================
+   HTML Racing — a self-contained top-down arcade racer.
+   No build step, no assets. Open this file in a browser.
+
+   Controls:
+     Accelerate : W / Up Arrow
+     Brake/Rev  : S / Down Arrow
+     Steer      : A D / Left Right
+     Start      : Enter / Space
+     Restart    : R
+     Pause      : P
+   ============================================================ */
+
+// ---------------- Config ----------------
+const CONFIG = {
+  trackWidth: 150,          // asphalt width, world units
+  borderWidth: 10,          // white edge strip width
+  samplesPerSegment: 18,    // smoothing density
+  checkpointCount: 8,       // ordered checkpoints around the loop (0 = start/finish)
+  checkpointRadius: 0.62,   // * trackWidth
+  totalLaps: 3,
+
+  carLength: 36,
+  carWidth: 19,
+
+  maxSpeed: 560,            // world units / second
+  accel: 430,
+  brake: 700,
+  reverseMax: 150,
+  drag: 0.28,               // natural slowdown per second
+  steerRate: 2.7,           // rad / s at full speed
+  grip: 9.0,                // lateral traction
+  offTrackSpeedFactor: 0.42,
+  offTrackGrip: 0.45,
+  offTrackDrag: 2.6,
+
+  colors: {
+    grass: '#3a7d44',
+    grassDark: '#2f6b39',
+    asphalt: '#3a3f47',
+    border: '#f2f2f2',
+    line: '#e8e8e8',
+    lineDark: '#cfcfcf',
+    start: '#ffffff',
+    car: '#e63946',
+    carDark: '#a4161a',
+    carGlass: '#2b3a4a',
+    hud: '#ffffff',
+    hudShadow: '#000000',
+  },
+};
+
+// Closed-loop circuit control points (world units). Rounded rectangle base.
+// Index 0 sits mid-straight so the car starts on asphalt, on a straight.
+const CONTROL_POINTS = [
+  [   0, -560], [ 820, -520], [ 880,    0], [ 820,  520],
+  [   0,  560], [-820,  520], [-880,    0], [-820, -520],
+];
+
+// ---------------- Track math (pure) ----------------
+
+function catmullRom(p0, p1, p2, p3, t) {
+  const t2 = t * t, t3 = t2 * t;
+  const a0 = -t3 + 2 * t2 - t;
+  const a1 =  3 * t3 - 5 * t2 + 2;
+  const a2 = -3 * t3 + 4 * t2 + t;
+  const a3 =  t3 - t2;
+  return [
+    0.5 * (a0 * p0[0] + a1 * p1[0] + a2 * p2[0] + a3 * p3[0]),
+    0.5 * (a0 * p0[1] + a1 * p1[1] + a2 * p2[1] + a3 * p3[1]),
+  ];
+}
+
+function buildTrackPoints(control, samplesPerSegment) {
+  const n = control.length;
+  const pts = [];
+  for (let i = 0; i < n; i++) {
+    const p0 = control[(i - 1 + n) % n];
+    const p1 = control[i];
+    const p2 = control[(i + 1) % n];
+    const p3 = control[(i + 2) % n];
+    for (let s = 0; s < samplesPerSegment; s++) {
+      pts.push(catmullRom(p0, p1, p2, p3, s / samplesPerSegment));
+    }
+  }
+  return pts;
+}
+
+function pointSegDist(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  const cx = ax + t * dx, cy = ay + t * dy;
+  return Math.hypot(px - cx, py - cy);
+}
+
+function buildWorld(control, samplesPerSegment, trackWidth) {
+  const pts = buildTrackPoints(control, samplesPerSegment);
+  const N = pts.length;
+  const segs = [];
+  for (let i = 0; i < N; i++) {
+    const a = pts[i], b = pts[(i + 1) % N];
+    segs.push([a[0], a[1], b[0], b[1]]);
+  }
+  // ordered checkpoints spaced along the loop; index 0 = start/finish
+  const cpCount = Math.max(2, CONFIG.checkpointCount);
+  const k = Math.max(1, Math.floor(N / cpCount));
+  const checkpoints = [];
+  for (let i = 0; i < cpCount; i++) checkpoints.push(pts[(i * k) % N].slice());
+
+  const start = pts[0].slice();
+  const next = pts[1 % N];
+  const startAngle = Math.atan2(next[1] - start[1], next[0] - start[0]);
+
+  return {
+    pts, segs, N,
+    halfWidth: trackWidth / 2,
+    checkpoints,
+    start, startAngle,
+  };
+}
+
+function distToTrack(world, x, y) {
+  let m = Infinity;
+  const segs = world.segs;
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    const d = pointSegDist(x, y, s[0], s[1], s[2], s[3]);
+    if (d < m) m = d;
+  }
+  return m;
+}
+
+// ---------------- Car physics (pure) ----------------
+
+function makeCar(world) {
+  return {
+    x: world.start[0], y: world.start[1],
+    angle: world.startAngle,
+    vx: 0, vy: 0,
+    onTrack: true,
+  };
+}
+
+function stepCar(car, input, dt, world) {
+  // steering (no turning when stationary; reduced off-track)
+  const speed = Math.hypot(car.vx, car.vy);
+  const speedFactor = Math.min(1, speed / CONFIG.maxSpeed);
+  const steer = (input.left ? -1 : 0) + (input.right ? 1 : 0);
+  const turnScale = car.onTrack ? 1 : 0.6;
+  car.angle += steer * CONFIG.steerRate * speedFactor * dt * turnScale;
+
+  // basis vectors in the (possibly new) heading
+  const fx = Math.cos(car.angle), fy = Math.sin(car.angle);
+
+  // split velocity into forward + lateral relative to heading
+  let vF = car.vx * fx + car.vy * fy;
+  let lx = car.vx - vF * fx, ly = car.vy - vF * fy;
+
+  // accelerate / brake / reverse
+  let a = 0;
+  if (input.forward) a += CONFIG.accel;
+  if (input.back) a -= (vF > 10 ? CONFIG.brake : CONFIG.accel * 0.6);
+  vF += a * dt;
+
+  // natural drag
+  vF *= Math.exp(-CONFIG.drag * dt);
+
+  // reverse clamp
+  if (vF < -CONFIG.reverseMax) vF = -CONFIG.reverseMax;
+
+  // traction: damp lateral slide
+  const damp = Math.exp(-CONFIG.grip * (car.onTrack ? 1 : CONFIG.offTrackGrip) * dt);
+  lx *= damp; ly *= damp;
+
+  // rebuild velocity
+  car.vx = fx * vF + lx;
+  car.vy = fy * vF + ly;
+
+  // off-track slowdown
+  if (!car.onTrack) {
+    const k = Math.exp(-CONFIG.offTrackDrag * dt);
+    car.vx *= k; car.vy *= k;
+  }
+
+  // speed cap
+  const maxSp = CONFIG.maxSpeed * (car.onTrack ? 1 : CONFIG.offTrackSpeedFactor);
+  const sp = Math.hypot(car.vx, car.vy);
+  if (sp > maxSp) { const s = maxSp / sp; car.vx *= s; car.vy *= s; }
+
+  // integrate
+  car.x += car.vx * dt;
+  car.y += car.vy * dt;
+
+  // surface
+  car.onTrack = distToTrack(world, car.x, car.y) <= world.halfWidth;
+}
+
+// ---------------- Race progress (pure) ----------------
+
+function makeState(world) {
+  return {
+    car: makeCar(world),
+    nextCp: 1,
+    laps: 0,
+    lapTimes: [],
+    bestLap: null,
+    lapStart: 0,
+    now: 0,
+    finished: false,
+    finishTime: null,
+  };
+}
+
+// returns 'lap' when a lap is completed
+function updateProgress(state, car, checkpoints) {
+  const target = checkpoints[state.nextCp];
+  const r = CONFIG.trackWidth * CONFIG.checkpointRadius;
+  if (Math.hypot(car.x - target[0], car.y - target[1]) < r) {
+    if (state.nextCp === 0) {
+      // crossed start/finish having visited every checkpoint in order
+      state.nextCp = 1;
+      state.laps++;
+      const lap = state.now - state.lapStart;
+      state.lapTimes.push(lap);
+      if (state.bestLap == null || lap < state.bestLap) state.bestLap = lap;
+      state.lapStart = state.now;
+      return 'lap';
+    } else {
+      state.nextCp++;
+      if (state.nextCp >= checkpoints.length) state.nextCp = 0;
+    }
+  }
+  return null;
+}
+
+// ---------------- Formatting ----------------
+
+function fmtTime(s) {
+  if (s == null || !isFinite(s)) return '--:--.--';
+  const m = Math.floor(s / 60);
+  const sec = s - m * 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = sec.toFixed(2).padStart(5, '0');
+  return mm + ':' + ss;
+}
+
+// ---------------- Rendering ----------------
+
+function buildTrackPath(world) {
+  const path = new Path2D();
+  const pts = world.pts;
+  path.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) path.lineTo(pts[i][0], pts[i][1]);
+  path.closePath();
+  return path;
+}
+
+function drawTrack(ctx, world, trackPath) {
+  const c = CONFIG.colors;
+  const half = world.halfWidth;
+
+  // asphalt + outer border
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = c.border;
+  ctx.lineWidth = CONFIG.trackWidth + 2 * CONFIG.borderWidth;
+  ctx.stroke(trackPath);
+  ctx.strokeStyle = c.asphalt;
+  ctx.lineWidth = CONFIG.trackWidth;
+  ctx.stroke(trackPath);
+
+  // dashed centerline
+  ctx.save();
+  ctx.setLineDash([26, 34]);
+  ctx.lineDashOffset = 0;
+  ctx.strokeStyle = c.line;
+  ctx.lineWidth = 4;
+  ctx.globalAlpha = 0.85;
+  ctx.stroke(trackPath);
+  ctx.restore();
+
+  // start/finish line (checkered) at pts[0], perpendicular to travel
+  const p0 = world.pts[0];
+  const p1 = world.pts[1 % world.N];
+  let dx = p1[0] - p0[0], dy = p1[1] - p0[1];
+  const len = Math.hypot(dx, dy) || 1;
+  dx /= len; dy /= len;
+  const nx = -dy, ny = dx; // perpendicular
+  const squares = 8;
+  const sq = (CONFIG.trackWidth / squares);
+  const depth = 18;
+  for (let i = 0; i < squares; i++) {
+    const off = -half + i * sq;
+    for (let j = 0; j < 2; j++) {
+      const along = (j - 0.5) * depth;
+      const baseX = p0[0] + nx * off + dx * along;
+      const baseY = p0[1] + ny * off + dy * along;
+      ctx.fillStyle = ((i + j) % 2 === 0) ? '#ffffff' : '#111111';
+      ctx.beginPath();
+      ctx.moveTo(baseX - dx * depth / 2 - nx * sq / 2, baseY - dy * depth / 2 - ny * sq / 2);
+      ctx.lineTo(baseX + dx * depth / 2 - nx * sq / 2, baseY + dy * depth / 2 - ny * sq / 2);
+      ctx.lineTo(baseX + dx * depth / 2 + nx * sq / 2, baseY + dy * depth / 2 + ny * sq / 2);
+      ctx.lineTo(baseX - dx * depth / 2 + nx * sq / 2, baseY - dy * depth / 2 + ny * sq / 2);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+}
+
+function drawCar(ctx, car) {
+  const c = CONFIG.colors;
+  const L = CONFIG.carLength, Wd = CONFIG.carWidth;
+  ctx.save();
+  ctx.translate(car.x, car.y);
+  ctx.rotate(car.angle);
+
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.28)';
+  ctx.beginPath();
+  ctx.ellipse(2, 3, L * 0.55, Wd * 0.62, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // body
+  ctx.fillStyle = car.onTrack ? c.car : '#ff9f1c';
+  roundRect(ctx, -L / 2, -Wd / 2, L, Wd, 5);
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = c.carDark;
+  ctx.stroke();
+
+  // rear darker strip
+  ctx.fillStyle = c.carDark;
+  roundRect(ctx, -L / 2, -Wd / 2, L * 0.22, Wd, 3);
+  ctx.fill();
+
+  // windshield / glass
+  ctx.fillStyle = c.carGlass;
+  roundRect(ctx, L * 0.02, -Wd / 2 + 3, L * 0.28, Wd - 6, 3);
+  ctx.fill();
+
+  // headlights
+  ctx.fillStyle = '#fff3b0';
+  ctx.fillRect(L / 2 - 4, -Wd / 2 + 2, 3, 4);
+  ctx.fillRect(L / 2 - 4, Wd / 2 - 6, 3, 4);
+
+  ctx.restore();
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+// ---------------- HUD ----------------
+
+function hudText(ctx, text, x, y, size, align, color) {
+  ctx.font = 'bold ' + size + 'px system-ui, Arial, sans-serif';
+  ctx.textAlign = align || 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = CONFIG.colors.hudShadow;
+  ctx.fillText(text, x + 1, y + 1);
+  ctx.fillStyle = color || CONFIG.colors.hud;
+  ctx.fillText(text, x, y);
+}
+
+function drawHUD(ctx, W, H, state, phase) {
+  const c = CONFIG.colors;
+  const speedKmh = Math.round(Math.hypot(state.car.vx, state.car.vy) * 0.18);
+  const pad = 16;
+
+  // speed (bottom-right)
+  ctx.save();
+  ctx.textAlign = 'right';
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  roundRect(ctx, W - pad - 150, H - pad - 74, 150, 74, 10); ctx.fill();
+  hudText(ctx, String(speedKmh), W - pad - 14, H - pad - 70, 44, 'right');
+  ctx.font = 'bold 14px system-ui, Arial, sans-serif';
+  ctx.fillStyle = c.hud; ctx.textAlign = 'right';
+  ctx.fillText('km/h', W - pad - 14, H - pad - 22);
+  ctx.restore();
+
+  // timing panel (top-left)
+  const panelW = 230, panelH = 108;
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  roundRect(ctx, pad, pad, panelW, panelH, 10); ctx.fill();
+  const lapTime = state.now - state.lapStart;
+  hudText(ctx, 'LAP ' + Math.min(state.laps + 1, CONFIG.totalLaps) + ' / ' + CONFIG.totalLaps, pad + 14, pad + 12, 18);
+  hudText(ctx, 'TIME ' + fmtTime(state.now), pad + 14, pad + 38, 16);
+  hudText(ctx, 'CUR  ' + fmtTime(lapTime), pad + 14, pad + 60, 16);
+  hudText(ctx, 'BEST ' + fmtTime(state.bestLap), pad + 14, pad + 82, 16, null, '#ffd166');
+  ctx.restore();
+
+  // progress hint (top-right small)
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  roundRect(ctx, W - pad - 150, pad, 150, 30, 8); ctx.fill();
+  hudText(ctx, 'CP ' + state.nextCp + '/' + (state.world ? state.world.checkpoints.length : 8), W - pad - 14, pad + 7, 14, 'right');
+  ctx.restore();
+}
+
+// ---------------- Screens ----------------
+
+function drawCenterText(ctx, W, H, title, subtitle, accent) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(10,14,20,0.62)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 64px system-ui, Arial, sans-serif';
+  ctx.fillStyle = accent || '#ffffff';
+  ctx.fillText(title, W / 2, H / 2 - 24);
+  if (subtitle) {
+    ctx.font = '20px system-ui, Arial, sans-serif';
+    ctx.fillStyle = '#dfe6ee';
+    ctx.fillText(subtitle, W / 2, H / 2 + 28);
+  }
+  ctx.restore();
+}
+
+// ---------------- Game wiring ----------------
+
+function init() {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const world = buildWorld(CONTROL_POINTS, CONFIG.samplesPerSegment, CONFIG.trackWidth);
+  const trackPath = buildTrackPath(world);
+
+  const keys = { forward: false, back: false, left: false, right: false };
+  let phase = 'menu';           // 'menu' | 'racing' | 'paused' | 'finished'
+  let state = makeState(world);
+  state.world = world;
+
+  let W = 0, H = 0;
+  function resize() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ----- input -----
+  const keyMap = {
+    'ArrowUp': 'forward', 'w': 'forward', 'W': 'forward',
+    'ArrowDown': 'back', 's': 'back', 'S': 'back',
+    'ArrowLeft': 'left', 'a': 'left', 'A': 'left',
+    'ArrowRight': 'right', 'd': 'right', 'D': 'right',
+  };
+
+  function restart() {
+    state = makeState(world);
+    state.world = world;
+    state.lapStart = 0;
+    state.now = 0;
+    phase = 'racing';
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (keyMap[e.key]) { keys[keyMap[e.key]] = true; e.preventDefault(); }
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      if (phase === 'menu' || phase === 'finished') restart();
+      else if (phase === 'paused') phase = 'racing';
+    }
+    if (e.key === 'r' || e.key === 'R') restart();
+    if (e.key === 'p' || e.key === 'P') {
+      if (phase === 'racing') phase = 'paused';
+      else if (phase === 'paused') phase = 'racing';
+    }
+    if (e.key === 'Escape' && phase === 'paused') phase = 'racing';
+  });
+  window.addEventListener('keyup', (e) => {
+    if (keyMap[e.key]) { keys[keyMap[e.key]] = false; e.preventDefault(); }
+  });
+  // release keys if window loses focus
+  window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+  // ----- render -----
+  function render() {
+    const c = CONFIG.colors;
+    // background grass with subtle variation
+    ctx.fillStyle = c.grass;
+    ctx.fillRect(0, 0, W, H);
+
+    // camera: follow car, world transform
+    const scale = 1;
+    ctx.save();
+    ctx.translate(W / 2, H / 2);
+    ctx.scale(scale, scale);
+    ctx.translate(-state.car.x, -state.car.y);
+
+    // grass texture dots (cheap parallax-free pattern)
+    drawGrass(ctx, state.car.x, state.car.y, W, H);
+
+    drawTrack(ctx, world, trackPath);
+    drawCar(ctx, state.car);
+
+    ctx.restore();
+
+    drawHUD(ctx, W, H, state, phase);
+
+    if (phase === 'menu') {
+      drawCenterText(ctx, W, H, 'HTML RACING',
+        'W/\u2191 accelerate \u00b7 S/\u2193 brake \u00b7 A/D steer \u00b7 ' + CONFIG.totalLaps + ' laps \u00b7 Press Enter to start', '#ffd166');
+    } else if (phase === 'paused') {
+      drawCenterText(ctx, W, H, 'PAUSED', 'Press P or Enter to resume \u00b7 R to restart', '#ffffff');
+    } else if (phase === 'finished') {
+      drawCenterText(ctx, W, H, 'FINISH!',
+        'Total ' + fmtTime(state.finishTime) + ' \u00b7 Best lap ' + fmtTime(state.bestLap) + ' \u00b7 Press R to restart', '#ffd166');
+    }
+  }
+
+  // simple grass speckle around view
+  function drawGrass(ctx, camX, camY, W, H) {
+    const c = CONFIG.colors;
+    const cell = 80;
+    const left = camX - W, right = camX + W;
+    const top = camY - H, bottom = camY + H;
+    ctx.fillStyle = c.grassDark;
+    const x0 = Math.floor(left / cell) * cell;
+    const y0 = Math.floor(top / cell) * cell;
+    for (let gx = x0; gx < right; gx += cell) {
+      for (let gy = y0; gy < bottom; gy += cell) {
+        // deterministic speckle
+        const h = Math.sin(gx * 12.9898 + gy * 78.233) * 43758.5453;
+        if (h - Math.floor(h) > 0.5) ctx.fillRect(gx + 18, gy + 18, 6, 6);
+      }
+    }
+  }
+
+  // ----- loop -----
+  let lastT = null;
+  function frame(t) {
+    let dt = 0;
+    if (lastT != null) dt = Math.min(0.05, (t - lastT) / 1000);
+    lastT = t;
+
+    if (phase === 'racing') {
+      state.now += dt;
+      stepCar(state.car, keys, dt, world);
+      updateProgress(state, state.car, world.checkpoints);
+
+      if (!state.finished && state.laps >= CONFIG.totalLaps) {
+        state.finished = true;
+        state.finishTime = state.now;
+        phase = 'finished';
+      }
+    }
+
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+}
+
+if (typeof document !== 'undefined') {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+}
+
+// Expose pure pieces for testing in non-browser environments.
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    CONFIG, CONTROL_POINTS,
+    catmullRom, buildTrackPoints, pointSegDist, buildWorld, distToTrack,
+    makeCar, stepCar, makeState, updateProgress, fmtTime,
+  };
+}
+</script>
+</body>
+</html>
