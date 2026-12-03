@@ -49,8 +49,8 @@ const CONFIG = {
   brake: 700,
   reverseMax: 150,
   drag: 0.28,
-  steerRate: 2.7,
-  steerResponse: 12,        // how quickly steering input eases in/out (1/s)
+  steerRate: 1.9,           // max heading change rate (rad/s at full speed)
+  steerResponse: 9,         // how quickly steering input eases in/out (1/s)
   grip: 9.0,
   offTrackSpeedFactor: 0.42,
   offTrackGrip: 0.45,
@@ -64,6 +64,7 @@ const CONFIG = {
   cameraHeight: 5.2,
   cameraLookAhead: 12,
   cameraLookHeight: 1.2,
+  cameraYawResponse: 8,     // how quickly the chase camera's heading follows the car (1/s)
 };
 
 // Closed-loop circuits. 2D control points -> 3D road (x, z). Add a track by pushing an object.
@@ -392,8 +393,7 @@ function init() {
 
   const camera = new THREE.PerspectiveCamera(58, 1, 0.1, 4000);
   camera.up.set(0, 1, 0);
-  const camPos = new THREE.Vector3();
-  const camLook = new THREE.Vector3();
+  let camYaw = 0;
   let camReady = false;
 
   // lighting
@@ -455,6 +455,7 @@ function init() {
   function resetSim() {
     acc = 0;
     prev = { x: state.car.x, y: state.car.y, angle: state.car.angle };
+    camYaw = state.car.angle;
     camReady = false;
   }
 
@@ -493,35 +494,30 @@ function init() {
     const ix = prev.x + (car.x - prev.x) * alpha;
     const iz = prev.y + (car.y - prev.y) * alpha;
     const ia = lerpAngle(prev.angle, car.angle, alpha);
-    const fx = Math.cos(ia), fz = Math.sin(ia);
 
     // place car at interpolated pose
     carMesh.position.set(ix, 0, iz);
     carMesh.rotation.y = -ia;
 
-    // chase camera behind + above, looking ahead, exponentially smoothed
-    const desiredPosX = ix - fx * CONFIG.cameraBehind;
-    const desiredPosZ = iz - fz * CONFIG.cameraBehind;
-    const desiredLookX = ix + fx * CONFIG.cameraLookAhead;
-    const desiredLookZ = iz + fz * CONFIG.cameraLookAhead;
-
+    // Chase camera: smooth the camera's own yaw instead of its world position, so
+    // the car stays centred and turns don't whip the view sideways.
     if (!camReady) {
-      camPos.set(desiredPosX, CONFIG.cameraHeight, desiredPosZ);
-      camLook.set(desiredLookX, CONFIG.cameraLookHeight, desiredLookZ);
+      camYaw = ia;
       camReady = true;
     } else {
-      // frame-rate independent smoothing
-      const k = 1 - Math.exp(-14 * dt);
-      camPos.x += (desiredPosX - camPos.x) * k;
-      camPos.y += (CONFIG.cameraHeight - camPos.y) * k;
-      camPos.z += (desiredPosZ - camPos.z) * k;
-      camLook.x += (desiredLookX - camLook.x) * k;
-      camLook.y += (CONFIG.cameraLookHeight - camLook.y) * k;
-      camLook.z += (desiredLookZ - camLook.z) * k;
+      camYaw = lerpAngle(camYaw, ia, 1 - Math.exp(-CONFIG.cameraYawResponse * dt));
     }
-
-    camera.position.copy(camPos);
-    camera.lookAt(camLook);
+    const cfx = Math.cos(camYaw), cfz = Math.sin(camYaw);
+    camera.position.set(
+      ix - cfx * CONFIG.cameraBehind,
+      CONFIG.cameraHeight,
+      iz - cfz * CONFIG.cameraBehind
+    );
+    camera.lookAt(
+      ix + cfx * CONFIG.cameraLookAhead,
+      CONFIG.cameraLookHeight,
+      iz + cfz * CONFIG.cameraLookAhead
+    );
 
     renderer.render(scene, camera);
 
