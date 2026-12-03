@@ -35,7 +35,7 @@
 
 // ---------------- Config ----------------
 const CONFIG = {
-  trackWidth: 150,          // asphalt width, world units
+  trackWidth: 200,          // asphalt width, world units
   checkpointCount: 8,       // ordered checkpoints around the loop (0 = start/finish)
   checkpointRadius: 0.85,   // * trackWidth
   totalLaps: 3,
@@ -44,13 +44,15 @@ const CONFIG = {
   carWidth: 1.9,
   carHeight: 1.0,
 
-  maxSpeed: 560,            // world units / second
+  maxSpeed: 520,            // world units / second
   accel: 430,
   brake: 700,
   reverseMax: 150,
   drag: 0.28,
-  steerRate: 1.9,           // max heading change rate (rad/s at full speed)
-  steerResponse: 9,         // how quickly steering input eases in/out (1/s)
+  steerRate: 1.2,           // max heading change rate (rad/s)
+  steerResponse: 6,         // how quickly steering input eases in/out (1/s)
+  maxLateralAccel: 480,     // cap turn rate at speed (world units/s^2); lower = wider turns
+  steerGripSpeed: 40,       // below this speed the car barely turns
   grip: 9.0,
   offTrackSpeedFactor: 0.42,
   offTrackGrip: 0.45,
@@ -86,8 +88,8 @@ const TRACKS = [
   {
     id: 'stadium', name: 'Stadium',
     control: [
-      [   0, -420], [ 820, -420], [ 820,  420], [   0,  420],
-      [-820,  420], [-820, -420],
+      [   0, -420], [ 700, -400], [ 820,    0], [ 700,  400],
+      [   0,  420], [-700,  400], [-820,    0], [-700, -400],
     ],
   },
   {
@@ -159,7 +161,6 @@ function makeCar(world) {
 
 function stepCar(car, input, dt, world) {
   const speed = Math.hypot(car.vx, car.vy);
-  const speedFactor = Math.min(1, speed / CONFIG.maxSpeed);
 
   // Ease the steering input instead of slamming between -1/0/+1. A quick tap
   // now nudges the car rather than snapping the heading sideways.
@@ -167,9 +168,12 @@ function stepCar(car, input, dt, world) {
   const steerResponse = 1 - Math.exp(-CONFIG.steerResponse * dt);
   car.steer = (car.steer || 0) + (targetSteer - (car.steer || 0)) * steerResponse;
 
-  const steer = car.steer;
+  // Turn rate shrinks as speed rises, so holding a direction at top speed
+  // curves gently instead of throwing the car off the road.
+  const steerGrip = Math.min(1, speed / CONFIG.steerGripSpeed);
+  const turnLimit = Math.min(CONFIG.steerRate, CONFIG.maxLateralAccel / Math.max(speed, 1));
   const turnScale = car.onTrack ? 1 : 0.6;
-  car.angle += steer * CONFIG.steerRate * speedFactor * dt * turnScale;
+  car.angle += car.steer * turnLimit * steerGrip * dt * turnScale;
 
   const fx = Math.cos(car.angle), fy = Math.sin(car.angle);
   let vF = car.vx * fx + car.vy * fy;
