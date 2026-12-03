@@ -220,6 +220,11 @@ function fmtTime(s) {
   return String(m).padStart(2, '0') + ':' + sec.toFixed(2).padStart(5, '0');
 }
 
+function lerpAngle(a, b, t) {
+  const d = (((b - a + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+  return a + d * t;
+}
+
 // ---------------- 3D scene ----------------
 
 function buildRoad(world) {
@@ -379,6 +384,9 @@ function init() {
 
   const camera = new THREE.PerspectiveCamera(58, 1, 0.1, 4000);
   camera.up.set(0, 1, 0);
+  const camPos = new THREE.Vector3();
+  const camLook = new THREE.Vector3();
+  let camReady = false;
 
   // lighting
   scene.add(new THREE.AmbientLight(0xffffff, 0.55));
@@ -413,6 +421,11 @@ function init() {
   let state = makeState(world); state.world = world;
   let W = 0, H = 0;
 
+  // Fixed-timestep physics + render interpolation = smooth motion at any refresh rate.
+  const PHYS_STEP = 1 / 120;
+  let acc = 0;
+  let prev = { x: state.car.x, y: state.car.y, angle: state.car.angle };
+
   function resize() {
     W = window.innerWidth; H = window.innerHeight;
     renderer.setSize(W, H);
@@ -431,14 +444,21 @@ function init() {
 
   function clearKeys() { for (const k in keys) keys[k] = false; }
 
+  function resetSim() {
+    acc = 0;
+    prev = { x: state.car.x, y: state.car.y, angle: state.car.angle };
+    camReady = false;
+  }
+
   function restart() {
     loadTrack(selectedTrack);
     state = makeState(world); state.world = world; state.lapStart = 0; state.now = 0;
-    clearKeys(); phase = 'racing';
+    clearKeys(); resetSim(); phase = 'racing';
   }
   function selectTrack(idx) {
     if (phase !== 'menu') return;
     loadTrack(idx); state = makeState(world); state.world = world; state.lapStart = 0; state.now = 0;
+    resetSim();
   }
 
   window.addEventListener('keydown', (e) => {
@@ -459,19 +479,41 @@ function init() {
   window.addEventListener('keyup', (e) => { if (keyMap[e.key]) { keys[keyMap[e.key]] = false; e.preventDefault(); } });
   window.addEventListener('blur', clearKeys);
 
-  // render
-  function render() {
+  // render (alpha = interpolation between last two physics steps)
+  function render(alpha, dt) {
     const car = state.car;
-    const cx = car.x, cz = car.y;
-    const fx = Math.cos(car.angle), fz = Math.sin(car.angle);
+    const ix = prev.x + (car.x - prev.x) * alpha;
+    const iz = prev.y + (car.y - prev.y) * alpha;
+    const ia = lerpAngle(prev.angle, car.angle, alpha);
+    const fx = Math.cos(ia), fz = Math.sin(ia);
 
-    // place car
-    carMesh.position.set(cx, 0, cz);
-    carMesh.rotation.y = -car.angle;
+    // place car at interpolated pose
+    carMesh.position.set(ix, 0, iz);
+    carMesh.rotation.y = -ia;
 
-    // chase camera behind + above, looking ahead
-    camera.position.set(cx - fx * CONFIG.cameraBehind, CONFIG.cameraHeight, cz - fz * CONFIG.cameraBehind);
-    camera.lookAt(cx + fx * CONFIG.cameraLookAhead, CONFIG.cameraLookHeight, cz + fz * CONFIG.cameraLookAhead);
+    // chase camera behind + above, looking ahead, exponentially smoothed
+    const desiredPosX = ix - fx * CONFIG.cameraBehind;
+    const desiredPosZ = iz - fz * CONFIG.cameraBehind;
+    const desiredLookX = ix + fx * CONFIG.cameraLookAhead;
+    const desiredLookZ = iz + fz * CONFIG.cameraLookAhead;
+
+    if (!camReady) {
+      camPos.set(desiredPosX, CONFIG.cameraHeight, desiredPosZ);
+      camLook.set(desiredLookX, CONFIG.cameraLookHeight, desiredLookZ);
+      camReady = true;
+    } else {
+      // frame-rate independent smoothing
+      const k = 1 - Math.exp(-14 * dt);
+      camPos.x += (desiredPosX - camPos.x) * k;
+      camPos.y += (CONFIG.cameraHeight - camPos.y) * k;
+      camPos.z += (desiredPosZ - camPos.z) * k;
+      camLook.x += (desiredLookX - camLook.x) * k;
+      camLook.y += (CONFIG.cameraLookHeight - camLook.y) * k;
+      camLook.z += (desiredLookZ - camLook.z) * k;
+    }
+
+    camera.position.copy(camPos);
+    camera.lookAt(camLook);
 
     renderer.render(scene, camera);
 
@@ -486,14 +528,29 @@ function init() {
   // loop
   let lastT = null;
   function frame(t) {
-    let dt = 0; if (lastT != null) dt = Math.min(0.05, (t - lastT) / 1000); lastT = t;
+    let dt = 0; if (lastT != null) dt = Math.min(0.1, (t - lastT) / 1000); lastT = t;
+
     if (phase === 'racing') {
-      state.now += dt;
-      stepCar(state.car, keys, dt, world);
-      updateProgress(state, state.car, world.checkpoints);
-      if (!state.finished && state.laps >= CONFIG.totalLaps) { state.finished = true; state.finishTime = state.now; phase = 'finished'; }
+      acc += dt;
+      let steps = 0;
+      while (acc >= PHYS_STEP && steps < 12) {
+        // remember the pre-step pose for render interpolation
+        prev.x = state.car.x; prev.y = state.car.y; prev.angle = state.car.angle;
+        state.now += PHYS_STEP;
+        stepCar(state.car, keys, PHYS_STEP, world);
+        updateProgress(state, state.car, world.checkpoints);
+        acc -= PHYS_STEP; steps++;
+        if (!state.finished && state.laps >= CONFIG.totalLaps) {
+          state.finished = true; state.finishTime = state.now; phase = 'finished'; break;
+        }
+      }
+      if (steps >= 12) acc = 0; // avoid spiral-of-death after a stall
+    } else {
+      acc = 0; // don't carry time across pause/menu
     }
-    render();
+
+    const alpha = phase === 'racing' ? Math.min(1, acc / PHYS_STEP) : 1;
+    render(alpha, dt);
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
