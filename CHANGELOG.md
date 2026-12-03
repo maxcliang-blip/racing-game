@@ -2,6 +2,18 @@
 
 All notable changes to HTML Racing.
 
+## [0.9.0] — 2026-12-03
+
+### Added
+- **Visual checkpoints.** Every checkpoint now has a gate with two posts, an overhead beam, and a painted line across the road.
+  - The **next checkpoint** is highlighted in gold and pulses in 3D; in 2D it is a thick gold line with edge markers.
+  - Other checkpoints are blue; the start/finish gate is white and the 2D checkered start line is kept.
+  - Gates rebuild correctly when switching tracks.
+
+### Changed
+- **Escape now pauses** during a race as well as resuming from the pause menu. `P` still works too.
+- Menu and pause-menu text updated to `P/Esc pause` and `P/Esc pause/resume`.
+
 ## [0.8.0] — 2026-12-03
 
 ### Added

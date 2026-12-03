@@ -149,6 +149,16 @@ const CONTROL_POINTS = TRACKS[0].control;
 // In-game changelog (C from the menu, pause menu, or while racing).
 const CHANGELOG = [
   {
+    version: '0.9.0', date: '2026-12-03',
+    items: [
+      'Escape now pauses the race as well as resuming it (P still works too).',
+      'Visual checkpoints on every track: a gate with posts and an overhead beam, plus a painted line across the road.',
+      'The next checkpoint is highlighted in gold and pulses in 3D; in 2D it is a thick gold line with edge markers.',
+      'Start/finish gate is shown in white, with the 2D checkered start line kept.',
+      'Checkpoint gates rebuild when switching tracks.',
+    ],
+  },
+  {
     version: '0.8.0', date: '2026-12-03',
     items: [
       'How to Play dialog: press H (or ?) for controls, drifting tips and a race guide.',
@@ -250,11 +260,17 @@ function buildWorld(control, samplesPerSegment, trackWidth) {
   const cpCount = Math.max(2, CONFIG.checkpointCount);
   const k = Math.max(1, Math.floor(N / cpCount));
   const checkpoints = [];
-  for (let i = 0; i < cpCount; i++) checkpoints.push(pts[(i * k) % N].slice());
+  const checkpointAngles = [];
+  for (let i = 0; i < cpCount; i++) {
+    const idx = (i * k) % N;
+    checkpoints.push(pts[idx].slice());
+    const prev = pts[(idx - 1 + N) % N], nxt = pts[(idx + 1) % N];
+    checkpointAngles.push(Math.atan2(nxt[1] - prev[1], nxt[0] - prev[0]));
+  }
   const start = pts[0].slice();
   const next = pts[1 % N];
   const startAngle = Math.atan2(next[1] - start[1], next[0] - start[0]);
-  return { pts, segs, N, halfWidth: trackWidth / 2, checkpoints, start, startAngle };
+  return { pts, segs, N, halfWidth: trackWidth / 2, checkpoints, checkpointAngles, start, startAngle };
 }
 
 function distToTrack(world, x, y) {
@@ -526,6 +542,50 @@ function disposeObject(obj) {
   });
 }
 
+function buildCheckpointGates(world) {
+  // A gate + a painted line at every checkpoint. The next gate is highlighted.
+  const group = new THREE.Group();
+  const gates = [];
+  const half = world.halfWidth + 2;
+  const H = 8;
+  const mats = {
+    active: new THREE.MeshStandardMaterial({ color: 0xffd166, emissive: 0x8a5a00, emissiveIntensity: 1.0, roughness: 0.35 }),
+    inactive: new THREE.MeshStandardMaterial({ color: 0x3f6fa8, emissive: 0x0b1c2e, emissiveIntensity: 0.5, roughness: 0.5 }),
+    start: new THREE.MeshStandardMaterial({ color: 0xeef2f8, emissive: 0x222222, emissiveIntensity: 0.4, roughness: 0.6 }),
+  };
+
+  for (let i = 0; i < world.checkpoints.length; i++) {
+    const p = world.checkpoints[i];
+    const a = world.checkpointAngles[i];
+    const nx = -Math.sin(a), nz = Math.cos(a);
+    const meshes = [];
+    const gate = new THREE.Group();
+
+    const postGeo = new THREE.BoxGeometry(1.4, H, 1.4);
+    for (const side of [-1, 1]) {
+      const post = new THREE.Mesh(postGeo, mats.inactive);
+      post.position.set(p[0] + nx * half * side, H / 2, p[1] + nz * half * side);
+      post.castShadow = true;
+      gate.add(post); meshes.push(post);
+    }
+
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(1.2, 1.2, 2 * half), mats.inactive);
+    beam.position.set(p[0], H, p[1]);
+    beam.rotation.y = -a;
+    beam.castShadow = true;
+    gate.add(beam); meshes.push(beam);
+
+    const strip = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.06, 2 * half), mats.inactive);
+    strip.position.set(p[0], 0.04, p[1]);
+    strip.rotation.y = -a;
+    gate.add(strip); meshes.push(strip);
+
+    group.add(gate);
+    gates.push({ index: i, meshes });
+  }
+  return { group, gates, mats };
+}
+
 // ---------------- 2D fallback rendering ----------------
 
 function buildTrackPath(world) {
@@ -593,6 +653,37 @@ function drawTrack2D(ctx, world, path) {
       ctx.lineTo(bx - dx * depth / 2 + nx * sq / 2, bz - dz * depth / 2 + nz * sq / 2);
       ctx.closePath();
       ctx.fill();
+    }
+  }
+}
+
+function drawCheckpoints2D(ctx, world, nextCp) {
+  const half = world.halfWidth;
+  for (let i = 0; i < world.checkpoints.length; i++) {
+    const p = world.checkpoints[i];
+    const a = world.checkpointAngles[i];
+    const nx = -Math.sin(a), nz = Math.cos(a);
+    const active = i === nextCp;
+    if (i === 0 && !active) continue; // start/finish is already checkered
+
+    ctx.save();
+    ctx.lineCap = 'butt';
+    ctx.strokeStyle = active ? '#ffd166' : 'rgba(90, 150, 220, 0.75)';
+    ctx.lineWidth = active ? 12 : 7;
+    ctx.setLineDash(active ? [] : [26, 18]);
+    ctx.beginPath();
+    ctx.moveTo(p[0] - nx * half, p[1] - nz * half);
+    ctx.lineTo(p[0] + nx * half, p[1] + nz * half);
+    ctx.stroke();
+    ctx.restore();
+
+    if (active) {
+      ctx.fillStyle = '#ffd166';
+      for (const side of [-1, 1]) {
+        ctx.beginPath();
+        ctx.arc(p[0] + nx * half * side, p[1] + nz * half * side, 9, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
   }
 }
@@ -736,7 +827,7 @@ function drawTrackSelector(ctx, W, H, selected) {
   ctx.font = '18px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee';
   ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start \u00b7 W/\u2191 accel \u00b7 S/\u2193 brake \u00b7 A/D steer \u00b7 Space drift \u00b7 ' + CONFIG.totalLaps + ' laps', W / 2, startY + n * gap + 20);
   ctx.fillStyle = '#9fb3c8';
-  ctx.fillText('P pause \u00b7 V 2D/3D \u00b7 Space/Shift drift \u00b7 C changelog \u00b7 H help', W / 2, startY + n * gap + 48);
+  ctx.fillText('P/Esc pause \u00b7 V 2D/3D \u00b7 Space/Shift drift \u00b7 C changelog \u00b7 H help', W / 2, startY + n * gap + 48);
   ctx.restore();
 }
 
@@ -755,7 +846,7 @@ function drawPauseMenu(ctx, W, H, selected) {
   }
   const bottom = startY + n * gap + 22;
   ctx.font = '17px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee';
-  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start \u00b7 P/Esc resume \u00b7 R restart \u00b7 V 2D/3D \u00b7 C changelog \u00b7 H help', W / 2, bottom);
+  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start \u00b7 P/Esc pause/resume \u00b7 R restart \u00b7 V 2D/3D \u00b7 C changelog \u00b7 H help', W / 2, bottom);
   ctx.restore();
 }
 
@@ -874,7 +965,7 @@ const HELP_SECTIONS = [
       '\u2022 Steer: A D / Left Right',
       '\u2022 Handbrake drift: Space / Shift (or tap brake while turning)',
       '\u2022 Switch 2D / 3D: V',
-      '\u2022 Pause menu: P / Esc',
+      '\u2022 Pause / resume: P / Esc',
       '\u2022 Restart race: R',
       '\u2022 Changelog: C',
       '\u2022 This help: H or ?',
@@ -894,7 +985,7 @@ const HELP_SECTIONS = [
     lines: [
       '\u2022 Brake before the corner, then accelerate out.',
       '\u2022 Use the full track width. Walls keep you in, but scraping them costs time.',
-      '\u2022 The HUD shows lap, total time, current/best lap, speed, checkpoint and DRIFT.',
+      '\u2022 The gold gate/line marks the next checkpoint; the HUD also shows lap, time, speed and DRIFT.',
     ],
   },
   {
@@ -962,7 +1053,7 @@ function init() {
   const carMesh = buildCarMesh(); scene.add(carMesh);
 
   // track state
-  let world, road, walls, trackPath2d, selectedTrack = 0;
+  let world, road, walls, checkpointGroup, checkpointGates = [], checkpointMats = null, trackPath2d, selectedTrack = 0;
   function loadTrack(idx) {
     selectedTrack = (idx + TRACKS.length) % TRACKS.length;
     const track = TRACKS[selectedTrack];
@@ -970,8 +1061,12 @@ function init() {
     trackPath2d = buildTrackPath(world);
     if (road) { scene.remove(road); road.geometry.dispose(); road.material.dispose(); }
     if (walls) { scene.remove(walls); disposeObject(walls); }
+    if (checkpointGroup) { scene.remove(checkpointGroup); disposeObject(checkpointGroup); }
     road = buildRoad(world); scene.add(road);
     walls = buildWalls(world); scene.add(walls);
+    const cp = buildCheckpointGates(world);
+    checkpointGroup = cp.group; checkpointGates = cp.gates; checkpointMats = cp.mats;
+    scene.add(checkpointGroup);
     return world;
   }
   loadTrack(0);
@@ -1104,8 +1199,11 @@ function init() {
       }
     }
     if (e.key === 'r' || e.key === 'R') restart();
-    if (e.key === 'p' || e.key === 'P') { if (phase === 'racing') phase = 'paused'; else if (phase === 'paused') phase = 'racing'; }
-    if (e.key === 'Escape' && phase === 'paused') phase = 'racing';
+    if (e.key === 'p' || e.key === 'P' || e.key === 'Escape') {
+      e.preventDefault();
+      if (phase === 'racing') phase = 'paused';
+      else if (phase === 'paused') phase = 'racing';
+    }
   });
   window.addEventListener('keyup', (e) => { if (keyMap[e.key]) { keys[keyMap[e.key]] = false; e.preventDefault(); } });
   window.addEventListener('blur', clearKeys);
@@ -1139,6 +1237,16 @@ function init() {
       CONFIG.cameraLookHeight,
       iz + cfz * CONFIG.cameraLookAhead
     );
+
+    // Highlight the next checkpoint gate and pulse it gently.
+    if (checkpointMats) {
+      checkpointMats.active.emissiveIntensity = 0.85 + 0.35 * Math.sin(Date.now() * 0.004);
+      for (const gate of checkpointGates) {
+        const mat = gate.index === state.nextCp ? checkpointMats.active
+          : (gate.index === 0 ? checkpointMats.start : checkpointMats.inactive);
+        for (const mesh of gate.meshes) mesh.material = mat;
+      }
+    }
 
     renderer.render(scene, camera);
   }
@@ -1176,6 +1284,7 @@ function init() {
     }
 
     drawTrack2D(ctx2d, world, trackPath2d);
+    drawCheckpoints2D(ctx2d, world, state.nextCp);
     drawCar2D(ctx2d, ix, iz, ia, car.onTrack);
     ctx2d.restore();
   }
