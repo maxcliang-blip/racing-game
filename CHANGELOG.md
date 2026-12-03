@@ -2,6 +2,15 @@
 
 All notable changes to HTML Racing.
 
+## [0.8.0] — 2026-12-03
+
+### Added
+- **How to Play dialog.** Press `H` (or `?`) for controls, drifting tips and a race guide.
+  - Scrollable panel, available from the menu, pause menu, finished screen, or mid-race.
+  - `H` and `C` switch between help and changelog; `Esc` or `Enter` closes either.
+  - Opening it mid-race pauses the physics and lap timer.
+- Menu and pause-menu help text now lists the help key.
+
 ## [0.7.0] — 2026-12-03
 
 ### Added

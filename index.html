@@ -36,6 +36,7 @@
      Pause      : P / Esc  (pause menu: choose track, Enter starts)
      View       : V  (toggle 2D / 3D)
      Changelog  : C  (Up/Down scroll, C/Esc close)
+     Help       : H or ?  (controls & how to play)
    ============================================================ */
 
 // ---------------- Config ----------------
@@ -147,6 +148,14 @@ const CONTROL_POINTS = TRACKS[0].control;
 
 // In-game changelog (C from the menu, pause menu, or while racing).
 const CHANGELOG = [
+  {
+    version: '0.8.0', date: '2026-12-03',
+    items: [
+      'How to Play dialog: press H (or ?) for controls, drifting tips and a race guide.',
+      'Scrollable help panel, available from the menu, pause menu, or mid-race.',
+      'H and C switch between help and changelog; Esc or Enter closes either.',
+    ],
+  },
   {
     version: '0.7.0', date: '2026-12-03',
     items: [
@@ -727,7 +736,7 @@ function drawTrackSelector(ctx, W, H, selected) {
   ctx.font = '18px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee';
   ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start \u00b7 W/\u2191 accel \u00b7 S/\u2193 brake \u00b7 A/D steer \u00b7 Space drift \u00b7 ' + CONFIG.totalLaps + ' laps', W / 2, startY + n * gap + 20);
   ctx.fillStyle = '#9fb3c8';
-  ctx.fillText('P pause \u00b7 V 2D/3D \u00b7 Space/Shift drift \u00b7 C changelog', W / 2, startY + n * gap + 48);
+  ctx.fillText('P pause \u00b7 V 2D/3D \u00b7 Space/Shift drift \u00b7 C changelog \u00b7 H help', W / 2, startY + n * gap + 48);
   ctx.restore();
 }
 
@@ -746,13 +755,14 @@ function drawPauseMenu(ctx, W, H, selected) {
   }
   const bottom = startY + n * gap + 22;
   ctx.font = '17px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee';
-  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start \u00b7 P/Esc resume \u00b7 R restart \u00b7 V 2D/3D \u00b7 C changelog', W / 2, bottom);
+  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start \u00b7 P/Esc resume \u00b7 R restart \u00b7 V 2D/3D \u00b7 C changelog \u00b7 H help', W / 2, bottom);
   ctx.restore();
 }
 
-// ---------------- Changelog overlay ----------------
+// ---------------- Info overlays (changelog + how to play) ----------------
 
 let changelogScroll = 0;
+let helpScroll = 0;
 
 function wrapText(ctx, text, maxWidth) {
   const words = text.split(' ');
@@ -771,7 +781,7 @@ function wrapText(ctx, text, maxWidth) {
   return lines;
 }
 
-function drawChangelog(ctx, W, H) {
+function drawInfoPanel(ctx, W, H, title, subtitle, sections, scroll, footer) {
   ctx.save();
   ctx.fillStyle = 'rgba(8,12,18,0.86)'; ctx.fillRect(0, 0, W, H);
 
@@ -785,36 +795,38 @@ function drawChangelog(ctx, W, H) {
 
   ctx.textAlign = 'left'; ctx.textBaseline = 'top';
   ctx.font = 'bold 30px system-ui, Arial, sans-serif'; ctx.fillStyle = '#ffd166';
-  ctx.fillText('CHANGELOG', px + 26, py + 20);
+  ctx.fillText(title, px + 26, py + 20);
   ctx.font = '14px system-ui, Arial, sans-serif'; ctx.fillStyle = '#9fb3c8';
-  ctx.fillText('HTML Racing \u00b7 update history', px + 26, py + 56);
+  ctx.fillText(subtitle, px + 26, py + 56);
 
   const viewX = px + 26, viewY = py + 86, viewW = pw - 52, viewH = ph - 138;
   const ops = [];
-  for (const rel of CHANGELOG) {
-    ops.push({ text: 'v' + rel.version + '   \u00b7   ' + rel.date, font: 'bold 19px system-ui, Arial, sans-serif', color: '#ffd166', h: 28 });
+  for (const sec of sections) {
+    ops.push({ text: sec.heading, font: 'bold 18px system-ui, Arial, sans-serif', color: '#ffd166', h: 28 });
     ctx.font = '15px system-ui, Arial, sans-serif';
-    for (const item of rel.items) {
-      for (const line of wrapText(ctx, '\u2022 ' + item, viewW - 6)) {
-        ops.push({ text: line, font: '15px system-ui, Arial, sans-serif', color: '#dfe6ee', h: 21 });
+    for (const line of sec.lines) {
+      for (const wrapped of wrapText(ctx, line, viewW - 6)) {
+        ops.push({ text: wrapped, font: '15px system-ui, Arial, sans-serif', color: '#dfe6ee', h: 21 });
       }
     }
-    ops.push({ text: '', font: '15px system-ui, Arial, sans-serif', color: '#dfe6ee', h: 14 });
+    ops.push({ text: '', h: 12 });
   }
 
   let total = 0;
   for (const o of ops) total += o.h;
   const maxScroll = Math.max(0, total - viewH);
-  changelogScroll = Math.max(0, Math.min(changelogScroll, maxScroll));
+  scroll = Math.max(0, Math.min(scroll, maxScroll));
 
   ctx.save();
   ctx.beginPath(); ctx.rect(viewX, viewY, viewW, viewH); ctx.clip();
-  let y = viewY - changelogScroll;
+  let y = viewY - scroll;
   for (const o of ops) {
     if (y + o.h >= viewY && y <= viewY + viewH) {
-      ctx.font = o.font; ctx.fillStyle = o.color;
-      ctx.textAlign = 'left'; ctx.textBaseline = 'top';
-      if (o.text) ctx.fillText(o.text, viewX, y);
+      if (o.text) {
+        ctx.font = o.font; ctx.fillStyle = o.color;
+        ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+        ctx.fillText(o.text, viewX, y);
+      }
     }
     y += o.h;
   }
@@ -823,15 +835,81 @@ function drawChangelog(ctx, W, H) {
   if (maxScroll > 0) {
     const trackH = viewH;
     const barH = Math.max(30, trackH * viewH / total);
-    const barY = viewY + (trackH - barH) * (changelogScroll / maxScroll);
+    const barY = viewY + (trackH - barH) * (scroll / maxScroll);
     ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.fillRect(px + pw - 16, viewY, 6, trackH);
     ctx.fillStyle = '#ffd166'; ctx.fillRect(px + pw - 16, barY, 6, barH);
   }
 
   ctx.font = '14px system-ui, Arial, sans-serif'; ctx.fillStyle = '#9fb3c8';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText('\u2191/\u2193 scroll \u00b7 C or Esc close', W / 2, py + ph - 26);
+  ctx.fillText(footer, W / 2, py + ph - 26);
   ctx.restore();
+  return scroll;
+}
+
+function changelogSections() {
+  return CHANGELOG.map((rel) => ({
+    heading: 'v' + rel.version + '   \u00b7   ' + rel.date,
+    lines: rel.items.map((item) => '\u2022 ' + item),
+  }));
+}
+
+function drawChangelog(ctx, W, H) {
+  changelogScroll = drawInfoPanel(ctx, W, H, 'CHANGELOG', 'HTML Racing \u00b7 update history',
+    changelogSections(), changelogScroll, '\u2191/\u2193 scroll \u00b7 C or Esc close');
+}
+
+const HELP_SECTIONS = [
+  {
+    heading: 'GOAL',
+    lines: [
+      '\u2022 Complete 3 laps as fast as you can. Checkpoints must be crossed in order, and the start/finish line counts the lap.',
+    ],
+  },
+  {
+    heading: 'CONTROLS',
+    lines: [
+      '\u2022 Accelerate: W / Up Arrow',
+      '\u2022 Brake / reverse: S / Down Arrow',
+      '\u2022 Steer: A D / Left Right',
+      '\u2022 Handbrake drift: Space / Shift (or tap brake while turning)',
+      '\u2022 Switch 2D / 3D: V',
+      '\u2022 Pause menu: P / Esc',
+      '\u2022 Restart race: R',
+      '\u2022 Changelog: C',
+      '\u2022 This help: H or ?',
+    ],
+  },
+  {
+    heading: 'DRIFTING',
+    lines: [
+      '\u2022 Initiate with Space/Shift or a brake-tap while turning.',
+      '\u2022 Keep the wheel turned to hold the slide; counter-steer to control the angle.',
+      '\u2022 Straighten the wheel or slow down to grip back up and get an exit boost.',
+      '\u2022 Drifting costs speed, so save it for tight corners.',
+    ],
+  },
+  {
+    heading: 'RACE TIPS',
+    lines: [
+      '\u2022 Brake before the corner, then accelerate out.',
+      '\u2022 Use the full track width. Walls keep you in, but scraping them costs time.',
+      '\u2022 The HUD shows lap, total time, current/best lap, speed, checkpoint and DRIFT.',
+    ],
+  },
+  {
+    heading: 'MENUS & VIEWS',
+    lines: [
+      '\u2022 V switches between the 3D chase camera and the 2D top-down view at any time.',
+      '\u2022 P or Esc opens the pause menu to switch tracks, restart, or resume.',
+      '\u2022 C opens the changelog; H opens this guide.',
+    ],
+  },
+];
+
+function drawHelp(ctx, W, H) {
+  helpScroll = drawInfoPanel(ctx, W, H, 'HOW TO PLAY', 'Controls & race guide',
+    HELP_SECTIONS, helpScroll, '\u2191/\u2193 scroll \u00b7 H or Esc close');
 }
 
 // ---------------- Game wiring ----------------
@@ -901,6 +979,7 @@ function init() {
   const keys = { forward: false, back: false, left: false, right: false, drift: false };
   let phase = 'menu';
   let changelogOpen = false;
+  let helpOpen = false;
   let state = makeState(world); state.world = world;
   let W = 0, H = 0;
 
@@ -955,10 +1034,32 @@ function init() {
   }
 
   window.addEventListener('keydown', (e) => {
-    // In-game changelog overlay: capture scrolling and close keys first.
+    // Info overlays capture scrolling and close keys first.
+    if (helpOpen) {
+      if (e.key === 'h' || e.key === 'H' || e.key === '?' || e.key === 'Escape' || e.key === 'Enter') {
+        e.preventDefault(); helpOpen = false;
+      } else if (e.key === 'c' || e.key === 'C') {
+        e.preventDefault(); helpOpen = false; changelogOpen = true; changelogScroll = 0;
+      } else if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') {
+        e.preventDefault(); helpScroll = Math.max(0, helpScroll - 36);
+      } else if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') {
+        e.preventDefault(); helpScroll += 36;
+      } else if (e.key === 'PageUp') {
+        e.preventDefault(); helpScroll = Math.max(0, helpScroll - 300);
+      } else if (e.key === 'PageDown') {
+        e.preventDefault(); helpScroll += 300;
+      } else if (e.key === 'Home') {
+        e.preventDefault(); helpScroll = 0;
+      } else if (e.key === 'End') {
+        e.preventDefault(); helpScroll = 1e6;
+      }
+      return;
+    }
     if (changelogOpen) {
       if (e.key === 'c' || e.key === 'C' || e.key === 'Escape' || e.key === 'Enter') {
         e.preventDefault(); changelogOpen = false;
+      } else if (e.key === 'h' || e.key === 'H' || e.key === '?') {
+        e.preventDefault(); changelogOpen = false; helpOpen = true; helpScroll = 0;
       } else if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') {
         e.preventDefault(); changelogScroll = Math.max(0, changelogScroll - 36);
       } else if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') {
@@ -974,7 +1075,12 @@ function init() {
       }
       return;
     }
-    if (e.key === 'c' || e.key === 'C') { e.preventDefault(); changelogOpen = true; changelogScroll = 0; return; }
+    if (e.key === 'h' || e.key === 'H' || e.key === '?') {
+      e.preventDefault(); helpOpen = true; helpScroll = 0; changelogOpen = false; return;
+    }
+    if (e.key === 'c' || e.key === 'C') {
+      e.preventDefault(); changelogOpen = true; changelogScroll = 0; helpOpen = false; return;
+    }
 
     if (keyMap[e.key]) { keys[keyMap[e.key]] = true; e.preventDefault(); }
 
@@ -1087,7 +1193,8 @@ function init() {
     else if (phase === 'paused') drawPauseMenu(hud, W, H, selectedTrack);
     else if (phase === 'finished') drawCenterText(hud, W, H, 'FINISH!', 'Total ' + fmtTime(state.finishTime) + ' \u00b7 Best lap ' + fmtTime(state.bestLap) + ' \u00b7 Press R or Enter to restart', '#ffd166');
 
-    if (changelogOpen) drawChangelog(hud, W, H);
+    if (helpOpen) drawHelp(hud, W, H);
+    else if (changelogOpen) drawChangelog(hud, W, H);
   }
 
   // loop
@@ -1095,7 +1202,7 @@ function init() {
   function frame(t) {
     let dt = 0; if (lastT != null) dt = Math.min(0.1, (t - lastT) / 1000); lastT = t;
 
-    if (phase === 'racing' && !changelogOpen) {
+    if (phase === 'racing' && !changelogOpen && !helpOpen) {
       acc += dt;
       let steps = 0;
       while (acc >= PHYS_STEP && steps < 12) {
@@ -1111,10 +1218,10 @@ function init() {
       }
       if (steps >= 12) acc = 0; // avoid spiral-of-death after a stall
     } else {
-      acc = 0; // don't carry time across pause/menu/changelog
+      acc = 0; // don't carry time across pause/menu/overlays
     }
 
-    const alpha = (phase === 'racing' && !changelogOpen) ? Math.min(1, acc / PHYS_STEP) : 1;
+    const alpha = (phase === 'racing' && !changelogOpen && !helpOpen) ? Math.min(1, acc / PHYS_STEP) : 1;
     render(alpha, dt);
     requestAnimationFrame(frame);
   }
