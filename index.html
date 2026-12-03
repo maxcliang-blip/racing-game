@@ -29,6 +29,7 @@
      Accelerate : W / Up Arrow
      Brake/Rev  : S / Down Arrow
      Steer      : A D / Left Right
+     Drift      : Space / Shift (or tap brake while turning)
      Start      : Enter / Space
      Track      : Left/Right in menu or pause menu (A/D also)
      Restart    : R
@@ -56,7 +57,24 @@ const CONFIG = {
   steerResponse: 6,         // how quickly steering input eases in/out (1/s)
   maxLateralAccel: 480,     // cap turn rate at speed (world units/s^2); lower = wider turns
   steerGripSpeed: 40,       // below this speed the car barely turns
-  grip: 9.0,
+  grip: 9.0,                // lateral grip: how fast sideways slip is scrubbed off (1/s)
+  gripSpeedLoss: 0.15,      // high speed slightly loosens grip (natural arcade slide)
+
+  // PolyTrack-style drift: high grip normally, handbrake/brake-tap breaks the
+  // rear loose, counter-steer to hold, release to grip up and drive out.
+  drift: {
+    engage: 9,              // how fast the drift state builds when initiated (1/s)
+    release: 2.6,           // how fast it grips back up when released (1/s)
+    gripLoss: 0.74,         // fraction of lateral grip removed at full drift
+    turnBoost: 0.6,          // extra heading rate at full drift
+    lateralBoost: 0.75,      // extra lateral-accel cap at full drift
+    drag: 0.6,              // speed scrub while sliding (1/s)
+    exitBoost: 45,          // small forward boost when the drift hooks up
+    minSpeed: 120,          // brake-tap only initiates a drift above this speed
+    maxSlip: 0.75,          // rad; arcade assist keeps big slides from spinning out
+    selfAlign: 3.5,         // how hard the nose is nudged back inside maxSlip (1/s)
+  },
+
   offTrackSpeedFactor: 0.42,
   offTrackGrip: 0.45,
   offTrackDrag: 2.6,
@@ -174,7 +192,7 @@ function distToTrack(world, x, y) {
 // ---------------- Car physics (pure; 2D world, y -> z) ----------------
 
 function makeCar(world) {
-  return { x: world.start[0], y: world.start[1], angle: world.startAngle, vx: 0, vy: 0, steer: 0, onTrack: true };
+  return { x: world.start[0], y: world.start[1], angle: world.startAngle, vx: 0, vy: 0, steer: 0, drift: 0, driftLatch: false, driftPower: 1, slip: 0, onTrack: true };
 }
 
 function stepCar(car, input, dt, world) {
@@ -186,28 +204,75 @@ function stepCar(car, input, dt, world) {
   const steerResponse = 1 - Math.exp(-CONFIG.steerResponse * dt);
   car.steer = (car.steer || 0) + (targetSteer - (car.steer || 0)) * steerResponse;
 
+  // Slip angle: how far the car's velocity points away from its nose.
+  const hx = Math.cos(car.angle), hy = Math.sin(car.angle);
+  const slip = Math.atan2(-car.vx * hy + car.vy * hx, Math.max(Math.abs(car.vx * hx + car.vy * hy), 1));
+  car.slip = slip;
+
+  // Drift state. Handbrake (Space/Shift) always initiates; a brake-tap while
+  // turning also kicks the rear out. Once loose, the drift latches while you
+  // keep the wheel turned, so you can counter-steer and hold it. Straightening
+  // the wheel (or slowing right down) grips back up.
+  if (input.drift) {
+    car.driftLatch = true;
+    car.driftPower = 1;
+  } else if (input.back && speed > CONFIG.drift.minSpeed && Math.abs(car.steer) > 0.3) {
+    car.driftLatch = true;
+    car.driftPower = 0.65; // a brake tap is a lighter kick than the handbrake
+  } else if (car.driftLatch && (!car.onTrack || Math.abs(car.steer) < 0.25 || speed < CONFIG.drift.minSpeed * 0.55)) {
+    car.driftLatch = false;
+  }
+  const driftTarget = car.driftLatch ? (car.driftPower || 1) : 0;
+  const prevDrift = car.drift || 0;
+  const driftRate = driftTarget > prevDrift ? CONFIG.drift.engage : CONFIG.drift.release;
+  car.drift = prevDrift + (driftTarget - prevDrift) * (1 - Math.exp(-driftRate * dt));
+  const drift = car.drift;
+
   // Turn rate shrinks as speed rises, so holding a direction at top speed
-  // curves gently instead of throwing the car off the road.
+  // curves gently instead of throwing the car off the road. Drifting lifts
+  // both limits slightly so you can rotate the car through the corner.
   const steerGrip = Math.min(1, speed / CONFIG.steerGripSpeed);
-  const turnLimit = Math.min(CONFIG.steerRate, CONFIG.maxLateralAccel / Math.max(speed, 1));
+  const turnLimit = Math.min(
+    CONFIG.steerRate * (1 + drift * CONFIG.drift.turnBoost),
+    (CONFIG.maxLateralAccel * (1 + drift * CONFIG.drift.lateralBoost)) / Math.max(speed, 1)
+  );
   const turnScale = car.onTrack ? 1 : 0.6;
   car.angle += car.steer * turnLimit * steerGrip * dt * turnScale;
 
+  // Arcade drift assist: past maxSlip the nose is gently pulled back toward the
+  // direction of travel, so a long slide can't turn into an unrecoverable spin.
+  const slipMag = Math.abs(slip);
+  if (slipMag > CONFIG.drift.maxSlip) {
+    const over = Math.min(slipMag - CONFIG.drift.maxSlip, 0.3);
+    car.angle += Math.sign(slip) * over * CONFIG.drift.selfAlign * dt;
+  }
+
+  // Re-split velocity against the new heading.
   const fx = Math.cos(car.angle), fy = Math.sin(car.angle);
   let vF = car.vx * fx + car.vy * fy;
-  let lx = car.vx - vF * fx, ly = car.vy - vF * fy;
+  let vLat = -car.vx * fy + car.vy * fx;
 
   let a = 0;
   if (input.forward) a += CONFIG.accel;
   if (input.back) a -= (vF > 10 ? CONFIG.brake : CONFIG.accel * 0.6);
   vF += a * dt;
-  vF *= Math.exp(-CONFIG.drag * dt);
+  vF *= Math.exp(-(CONFIG.drag + CONFIG.drift.drag * drift) * dt);
   if (vF < -CONFIG.reverseMax) vF = -CONFIG.reverseMax;
 
-  const damp = Math.exp(-CONFIG.grip * (car.onTrack ? 1 : CONFIG.offTrackGrip) * dt);
-  lx *= damp; ly *= damp;
+  // Lateral grip scrubs off sideways velocity. While drifting the rear lets go,
+  // so the slide persists and counter-steering is what brings it back in line.
+  const speedFactor = Math.min(1, speed / CONFIG.maxSpeed);
+  const gripMul = (car.onTrack ? 1 : CONFIG.offTrackGrip)
+    * (1 - CONFIG.gripSpeedLoss * speedFactor)
+    * (1 - CONFIG.drift.gripLoss * drift);
+  vLat *= Math.exp(-CONFIG.grip * gripMul * dt);
 
-  car.vx = fx * vF + lx; car.vy = fy * vF + ly;
+  // Hooking up out of a drift gives a small forward push.
+  const driftDrop = prevDrift - drift;
+  if (driftDrop > 0 && input.forward) vF += driftDrop * CONFIG.drift.exitBoost;
+
+  car.vx = fx * vF - fy * vLat;
+  car.vy = fy * vF + fx * vLat;
   if (!car.onTrack) { const k = Math.exp(-CONFIG.offTrackDrag * dt); car.vx *= k; car.vy *= k; }
 
   const maxSp = CONFIG.maxSpeed * (car.onTrack ? 1 : CONFIG.offTrackSpeedFactor);
@@ -435,6 +500,12 @@ function drawHUD(ctx, W, H, state, phase) {
   ctx.fillStyle = 'rgba(0,0,0,0.45)'; roundRect(ctx, W - pad - 150, H - pad - 74, 150, 74, 10); ctx.fill();
   hudText(ctx, String(speedKmh), W - pad - 14, H - pad - 70, 44, 'right');
   ctx.font = 'bold 14px system-ui, Arial, sans-serif'; ctx.fillStyle = '#fff'; ctx.textAlign = 'right'; ctx.fillText('km/h', W - pad - 14, H - pad - 22);
+
+  // Drift indicator: shows while the rear is loose and the car is actually sliding.
+  const slip = Math.abs(state.car.slip || 0);
+  if ((state.car.drift || 0) > 0.2 && slip > 0.12 && speedKmh > 20) {
+    hudText(ctx, 'DRIFT', W - pad - 14, H - pad - 100, 20, 'right', '#ffd166');
+  }
   ctx.restore();
 
   const panelW = 230, panelH = 108;
@@ -476,9 +547,9 @@ function drawTrackSelector(ctx, W, H, selected) {
     ctx.fillText((sel ? '\u25b6 ' : '   ') + TRACKS[i].name, W / 2, startY + i * gap);
   }
   ctx.font = '18px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee';
-  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start \u00b7 W/\u2191 accel \u00b7 S/\u2193 brake \u00b7 A/D steer \u00b7 ' + CONFIG.totalLaps + ' laps', W / 2, startY + n * gap + 20);
+  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start \u00b7 W/\u2191 accel \u00b7 S/\u2193 brake \u00b7 A/D steer \u00b7 Space drift \u00b7 ' + CONFIG.totalLaps + ' laps', W / 2, startY + n * gap + 20);
   ctx.fillStyle = '#9fb3c8';
-  ctx.fillText('P pause \u00b7 V 2D/3D', W / 2, startY + n * gap + 48);
+  ctx.fillText('P pause \u00b7 V 2D/3D \u00b7 Space/Shift drift', W / 2, startY + n * gap + 48);
   ctx.restore();
 }
 
@@ -497,7 +568,7 @@ function drawPauseMenu(ctx, W, H, selected) {
   }
   const bottom = startY + n * gap + 22;
   ctx.font = '17px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee';
-  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start selected \u00b7 P/Esc resume \u00b7 R restart \u00b7 V 2D/3D', W / 2, bottom);
+  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start selected \u00b7 P/Esc resume \u00b7 R restart \u00b7 V 2D/3D \u00b7 Space drift', W / 2, bottom);
   ctx.restore();
 }
 
@@ -563,7 +634,7 @@ function init() {
   }
   loadTrack(0);
 
-  const keys = { forward: false, back: false, left: false, right: false };
+  const keys = { forward: false, back: false, left: false, right: false, drift: false };
   let phase = 'menu';
   let state = makeState(world); state.world = world;
   let W = 0, H = 0;
@@ -595,6 +666,7 @@ function init() {
     'ArrowDown': 'back', 's': 'back', 'S': 'back',
     'ArrowLeft': 'left', 'a': 'left', 'A': 'left',
     'ArrowRight': 'right', 'd': 'right', 'D': 'right',
+    ' ': 'drift', 'Shift': 'drift',
   };
 
   function clearKeys() { for (const k in keys) keys[k] = false; }
@@ -631,7 +703,13 @@ function init() {
 
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      if (phase === 'menu' || phase === 'finished' || phase === 'paused') restart();
+      // Space is the drift key, so only use it to start from the menu/finish;
+      // in the pause menu Enter starts the selected track (Space stays a drift key).
+      if (e.key === 'Enter') {
+        if (phase === 'menu' || phase === 'finished' || phase === 'paused') restart();
+      } else if (phase === 'menu' || phase === 'finished') {
+        restart();
+      }
     }
     if (e.key === 'r' || e.key === 'R') restart();
     if (e.key === 'p' || e.key === 'P') { if (phase === 'racing') phase = 'paused'; else if (phase === 'paused') phase = 'racing'; }

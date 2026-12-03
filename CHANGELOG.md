@@ -2,6 +2,23 @@
 
 All notable changes to HTML Racing.
 
+## [0.6.0] — 2026-12-03
+
+### Added
+- **PolyTrack-style drift physics.** The car now has a real slip angle: grip normally keeps it planted, but the rear can break loose for controlled oversteer.
+  - **Handbrake / drift:** `Space` or `Shift`. Holds a slide while you keep the wheel turned.
+  - **Brake-tap initiation:** tap `S`/`↓` while turning above ~120 speed for a lighter drift without the handbrake.
+  - **Counter-steer to hold**, straighten the wheel (or slow right down) to grip back up.
+  - **Drift exit boost:** hooking up out of a slide gives a small forward push.
+  - Arcade self-align assist caps slides at ~43° so the car can't spin out.
+- HUD **DRIFT** indicator while the car is actually sliding.
+- Drift keys listed in the menu and pause menu.
+
+### Changed
+- Lateral grip now varies slightly with speed for a natural high-speed arcade slide.
+- Off-track or slowing below the drift threshold cancels a drift.
+- Existing steering limits and 120 Hz fixed timestep retained, so normal driving still feels gentle.
+
 ## [0.5.0] — 2026-12-03
 
 ### Added
