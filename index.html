@@ -33,7 +33,7 @@ const CONFIG = {
   borderWidth: 10,          // white edge strip width
   samplesPerSegment: 18,    // smoothing density
   checkpointCount: 8,       // ordered checkpoints around the loop (0 = start/finish)
-  checkpointRadius: 0.62,   // * trackWidth
+  checkpointRadius: 0.85,   // * trackWidth
   totalLaps: 3,
 
   carLength: 36,
@@ -66,12 +66,45 @@ const CONFIG = {
   },
 };
 
-// Closed-loop circuit control points (world units). Rounded rectangle base.
-// Index 0 sits mid-straight so the car starts on asphalt, on a straight.
-const CONTROL_POINTS = [
-  [   0, -560], [ 820, -520], [ 880,    0], [ 820,  520],
-  [   0,  560], [-820,  520], [-880,    0], [-820, -520],
+// Closed-loop circuits (world units). Index 0 sits mid-straight so the car
+// starts on asphalt, on a straight. Add a track by pushing another object.
+const TRACKS = [
+  {
+    id: 'circuit',
+    name: 'Rounded Circuit',
+    control: [
+      [   0, -560], [ 820, -520], [ 880,    0], [ 820,  520],
+      [   0,  560], [-820,  520], [-880,    0], [-820, -520],
+    ],
+  },
+  {
+    id: 'oval',
+    name: 'Oval',
+    control: [
+      [   0, -520], [ 680, -500], [ 900,    0], [ 680,  500],
+      [   0,  520], [-680,  500], [-900,    0], [-680, -500],
+    ],
+  },
+  {
+    id: 'stadium',
+    name: 'Stadium',
+    control: [
+      [   0, -420], [ 820, -420], [ 820,  420], [   0,  420],
+      [-820,  420], [-820, -420],
+    ],
+  },
+  {
+    id: 'diamond',
+    name: 'Diamond',
+    control: [
+      [   0, -560], [ 640, -320], [ 800,    0], [ 640,  320],
+      [   0,  560], [-640,  320], [-800,    0], [-640, -320],
+    ],
+  },
 ];
+
+// Backwards-compatible alias for the first track.
+const CONTROL_POINTS = TRACKS[0].control;
 
 // ---------------- Track math (pure) ----------------
 
@@ -442,13 +475,57 @@ function drawCenterText(ctx, W, H, title, subtitle, accent) {
   ctx.restore();
 }
 
+function drawTrackSelector(ctx, W, H, selected) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(10,14,20,0.72)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.font = 'bold 56px system-ui, Arial, sans-serif';
+  ctx.fillStyle = '#ffd166';
+  ctx.fillText('HTML RACING', W / 2, H / 2 - 110);
+
+  ctx.font = 'bold 22px system-ui, Arial, sans-serif';
+  ctx.fillStyle = '#dfe6ee';
+  ctx.fillText('Choose a track', W / 2, H / 2 - 56);
+
+  const n = TRACKS.length;
+  const startY = H / 2 - 14;
+  const gap = 38;
+  for (let i = 0; i < n; i++) {
+    const sel = i === selected;
+    ctx.font = (sel ? 'bold 24px' : '20px') + ' system-ui, Arial, sans-serif';
+    ctx.fillStyle = sel ? '#ffd166' : '#dfe6ee';
+    ctx.fillText((sel ? '\u25b6 ' : '   ') + TRACKS[i].name, W / 2, startY + i * gap);
+  }
+
+  const bottom = startY + n * gap + 28;
+  ctx.font = '18px system-ui, Arial, sans-serif';
+  ctx.fillStyle = '#dfe6ee';
+  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start \u00b7 W/\u2191 accel \u00b7 S/\u2193 brake \u00b7 A/D steer \u00b7 ' + CONFIG.totalLaps + ' laps', W / 2, bottom);
+
+  ctx.restore();
+}
+
 // ---------------- Game wiring ----------------
 
 function init() {
   const canvas = document.getElementById('game');
   const ctx = canvas.getContext('2d');
-  const world = buildWorld(CONTROL_POINTS, CONFIG.samplesPerSegment, CONFIG.trackWidth);
-  const trackPath = buildTrackPath(world);
+  let world;                 // current track
+  let trackPath;             // prebuilt Path2D for current track
+  let selectedTrack = 0;     // index into TRACKS
+
+  function loadTrack(idx) {
+    selectedTrack = (idx + TRACKS.length) % TRACKS.length;
+    const track = TRACKS[selectedTrack];
+    world = buildWorld(track.control, CONFIG.samplesPerSegment, CONFIG.trackWidth);
+    trackPath = buildTrackPath(world);
+    return world;
+  }
+
+  loadTrack(0);
 
   const keys = { forward: false, back: false, left: false, right: false };
   let phase = 'menu';           // 'menu' | 'racing' | 'paused' | 'finished'
@@ -472,6 +549,7 @@ function init() {
   };
 
   function restart() {
+    loadTrack(selectedTrack);
     state = makeState(world);
     state.world = world;
     state.lapStart = 0;
@@ -479,8 +557,23 @@ function init() {
     phase = 'racing';
   }
 
+  // pick a track in the menu; rebuilds world + resets car
+  function selectTrack(idx) {
+    if (phase !== 'menu') return;
+    loadTrack(idx);
+    state = makeState(world);
+    state.world = world;
+    state.lapStart = 0;
+    state.now = 0;
+  }
+
   window.addEventListener('keydown', (e) => {
     if (keyMap[e.key]) { keys[keyMap[e.key]] = true; e.preventDefault(); }
+    // track selector in the menu
+    if (phase === 'menu') {
+      if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') { e.preventDefault(); selectTrack(selectedTrack - 1); }
+      if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') { e.preventDefault(); selectTrack(selectedTrack + 1); }
+    }
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       if (phase === 'menu' || phase === 'finished') restart();
@@ -524,8 +617,7 @@ function init() {
     drawHUD(ctx, W, H, state, phase);
 
     if (phase === 'menu') {
-      drawCenterText(ctx, W, H, 'HTML RACING',
-        'W/\u2191 accelerate \u00b7 S/\u2193 brake \u00b7 A/D steer \u00b7 ' + CONFIG.totalLaps + ' laps \u00b7 Press Enter to start', '#ffd166');
+      drawTrackSelector(ctx, W, H, selectedTrack);
     } else if (phase === 'paused') {
       drawCenterText(ctx, W, H, 'PAUSED', 'Press P or Enter to resume \u00b7 R to restart', '#ffffff');
     } else if (phase === 'finished') {
@@ -589,7 +681,7 @@ if (typeof document !== 'undefined') {
 // Expose pure pieces for testing in non-browser environments.
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    CONFIG, CONTROL_POINTS,
+    CONFIG, CONTROL_POINTS, TRACKS,
     catmullRom, buildTrackPoints, pointSegDist, buildWorld, distToTrack,
     makeCar, stepCar, makeState, updateProgress, fmtTime,
   };
