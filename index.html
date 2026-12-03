@@ -50,6 +50,7 @@ const CONFIG = {
   reverseMax: 150,
   drag: 0.28,
   steerRate: 2.7,
+  steerResponse: 12,        // how quickly steering input eases in/out (1/s)
   grip: 9.0,
   offTrackSpeedFactor: 0.42,
   offTrackGrip: 0.45,
@@ -152,13 +153,20 @@ function distToTrack(world, x, y) {
 // ---------------- Car physics (pure; 2D world, y -> z) ----------------
 
 function makeCar(world) {
-  return { x: world.start[0], y: world.start[1], angle: world.startAngle, vx: 0, vy: 0, onTrack: true };
+  return { x: world.start[0], y: world.start[1], angle: world.startAngle, vx: 0, vy: 0, steer: 0, onTrack: true };
 }
 
 function stepCar(car, input, dt, world) {
   const speed = Math.hypot(car.vx, car.vy);
   const speedFactor = Math.min(1, speed / CONFIG.maxSpeed);
-  const steer = (input.left ? -1 : 0) + (input.right ? 1 : 0);
+
+  // Ease the steering input instead of slamming between -1/0/+1. A quick tap
+  // now nudges the car rather than snapping the heading sideways.
+  const targetSteer = (input.left ? -1 : 0) + (input.right ? 1 : 0);
+  const steerResponse = 1 - Math.exp(-CONFIG.steerResponse * dt);
+  car.steer = (car.steer || 0) + (targetSteer - (car.steer || 0)) * steerResponse;
+
+  const steer = car.steer;
   const turnScale = car.onTrack ? 1 : 0.6;
   car.angle += steer * CONFIG.steerRate * speedFactor * dt * turnScale;
 
