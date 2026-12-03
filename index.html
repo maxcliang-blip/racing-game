@@ -7,12 +7,14 @@
 <style>
   html, body { margin: 0; padding: 0; height: 100%; background: #14181f; overflow: hidden; }
   canvas { display: block; }
-  #game { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #game, #game2d { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #game2d { display: none; background: #3a7d44; }
   #hud  { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 </style>
 </head>
 <body>
 <canvas id="game"></canvas>
+<canvas id="game2d"></canvas>
 <canvas id="hud"></canvas>
 <!-- Three.js (WebGL 3D renderer). Pure game logic below is library-agnostic. -->
 <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
@@ -28,9 +30,10 @@
      Brake/Rev  : S / Down Arrow
      Steer      : A D / Left Right
      Start      : Enter / Space
-     Track      : Left/Right in menu (A/D also)
+     Track      : Left/Right in menu or pause menu (A/D also)
      Restart    : R
-     Pause      : P
+     Pause      : P / Esc  (pause menu: choose track, Enter starts)
+     View       : V  (toggle 2D / 3D)
    ============================================================ */
 
 // ---------------- Config ----------------
@@ -67,6 +70,21 @@ const CONFIG = {
   cameraLookAhead: 12,
   cameraLookHeight: 1.2,
   cameraYawResponse: 8,     // how quickly the chase camera's heading follows the car (1/s)
+
+  // 2D view (top-down fallback)
+  view2dScale: 0.8,
+  carLength2d: 36,
+  carWidth2d: 19,
+  colors: {
+    grass: '#3a7d44',
+    grassDark: '#2f6b39',
+    asphalt: '#3a3f47',
+    border: '#f2f2f2',
+    line: '#e8e8e8',
+    car: '#e63946',
+    carDark: '#a4161a',
+    carGlass: '#2b3a4a',
+  },
 };
 
 // Closed-loop circuits. 2D control points -> 3D road (x, z). Add a track by pushing an object.
@@ -269,6 +287,98 @@ function buildRoad(world) {
   return mesh;
 }
 
+// ---------------- 2D fallback rendering ----------------
+
+function buildTrackPath(world) {
+  const path = new Path2D();
+  const pts = world.pts;
+  path.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) path.lineTo(pts[i][0], pts[i][1]);
+  path.closePath();
+  return path;
+}
+
+function drawTrack2D(ctx, world, path) {
+  const c = CONFIG.colors;
+  const half = world.halfWidth;
+
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = c.border;
+  ctx.lineWidth = CONFIG.trackWidth + 20;
+  ctx.stroke(path);
+
+  ctx.strokeStyle = c.asphalt;
+  ctx.lineWidth = CONFIG.trackWidth;
+  ctx.stroke(path);
+
+  ctx.save();
+  ctx.setLineDash([26, 34]);
+  ctx.strokeStyle = c.line;
+  ctx.lineWidth = 4;
+  ctx.globalAlpha = 0.8;
+  ctx.stroke(path);
+  ctx.restore();
+
+  // checkered start/finish at pts[0]
+  const p0 = world.pts[0];
+  const p1 = world.pts[1 % world.N];
+  let dx = p1[0] - p0[0], dz = p1[1] - p0[1];
+  const len = Math.hypot(dx, dz) || 1; dx /= len; dz /= len;
+  const nx = -dz, nz = dx;
+  const squares = 8, sq = CONFIG.trackWidth / squares, depth = 18;
+  for (let i = 0; i < squares; i++) {
+    const off = -half + i * sq;
+    for (let j = 0; j < 2; j++) {
+      const along = (j - 0.5) * depth;
+      const bx = p0[0] + nx * off + dx * along;
+      const bz = p0[1] + nz * off + dz * along;
+      ctx.fillStyle = ((i + j) % 2 === 0) ? '#ffffff' : '#111111';
+      ctx.beginPath();
+      ctx.moveTo(bx - dx * depth / 2 - nx * sq / 2, bz - dz * depth / 2 - nz * sq / 2);
+      ctx.lineTo(bx + dx * depth / 2 - nx * sq / 2, bz + dz * depth / 2 - nz * sq / 2);
+      ctx.lineTo(bx + dx * depth / 2 + nx * sq / 2, bz + dz * depth / 2 + nz * sq / 2);
+      ctx.lineTo(bx - dx * depth / 2 + nx * sq / 2, bz - dz * depth / 2 + nz * sq / 2);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+}
+
+function drawCar2D(ctx, x, z, angle, onTrack) {
+  const c = CONFIG.colors;
+  const L = CONFIG.carLength2d, Wd = CONFIG.carWidth2d;
+  ctx.save();
+  ctx.translate(x, z);
+  ctx.rotate(angle);
+
+  ctx.fillStyle = 'rgba(0,0,0,0.28)';
+  ctx.beginPath();
+  ctx.ellipse(2, 3, L * 0.55, Wd * 0.62, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = onTrack ? c.car : '#ff9f1c';
+  roundRect(ctx, -L / 2, -Wd / 2, L, Wd, 5);
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = c.carDark;
+  ctx.stroke();
+
+  ctx.fillStyle = c.carDark;
+  roundRect(ctx, -L / 2, -Wd / 2, L * 0.22, Wd, 3);
+  ctx.fill();
+
+  ctx.fillStyle = c.carGlass;
+  roundRect(ctx, L * 0.02, -Wd / 2 + 3, L * 0.28, Wd - 6, 3);
+  ctx.fill();
+
+  ctx.fillStyle = '#fff3b0';
+  ctx.fillRect(L / 2 - 4, -Wd / 2 + 2, 3, 4);
+  ctx.fillRect(L / 2 - 4, Wd / 2 - 6, 3, 4);
+
+  ctx.restore();
+}
+
 function buildCarMesh() {
   const group = new THREE.Group();
   const L = CONFIG.carLength, Wd = CONFIG.carWidth, H = CONFIG.carHeight;
@@ -366,7 +476,28 @@ function drawTrackSelector(ctx, W, H, selected) {
     ctx.fillText((sel ? '\u25b6 ' : '   ') + TRACKS[i].name, W / 2, startY + i * gap);
   }
   ctx.font = '18px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee';
-  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start \u00b7 W/\u2191 accel \u00b7 S/\u2193 brake \u00b7 A/D steer \u00b7 ' + CONFIG.totalLaps + ' laps', W / 2, startY + n * gap + 28);
+  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start \u00b7 W/\u2191 accel \u00b7 S/\u2193 brake \u00b7 A/D steer \u00b7 ' + CONFIG.totalLaps + ' laps', W / 2, startY + n * gap + 20);
+  ctx.fillStyle = '#9fb3c8';
+  ctx.fillText('P pause \u00b7 V 2D/3D', W / 2, startY + n * gap + 48);
+  ctx.restore();
+}
+
+function drawPauseMenu(ctx, W, H, selected) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(10,14,20,0.74)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = 'bold 52px system-ui, Arial, sans-serif'; ctx.fillStyle = '#ffffff'; ctx.fillText('PAUSED', W / 2, H / 2 - 110);
+  ctx.font = 'bold 20px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee'; ctx.fillText('Switch track', W / 2, H / 2 - 58);
+  const n = TRACKS.length, startY = H / 2 - 16, gap = 36;
+  for (let i = 0; i < n; i++) {
+    const sel = i === selected;
+    ctx.font = (sel ? 'bold 24px' : '20px') + ' system-ui, Arial, sans-serif';
+    ctx.fillStyle = sel ? '#ffd166' : '#dfe6ee';
+    ctx.fillText((sel ? '\u25b6 ' : '   ') + TRACKS[i].name, W / 2, startY + i * gap);
+  }
+  const bottom = startY + n * gap + 22;
+  ctx.font = '17px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee';
+  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start selected \u00b7 P/Esc resume \u00b7 R restart \u00b7 V 2D/3D', W / 2, bottom);
   ctx.restore();
 }
 
@@ -382,8 +513,11 @@ function init() {
   }
 
   const canvas = document.getElementById('game');
+  const canvas2d = document.getElementById('game2d');
+  const ctx2d = canvas2d.getContext('2d');
   const hudCanvas = document.getElementById('hud');
   const hud = hudCanvas.getContext('2d');
+  let viewMode = '3d'; // '3d' | '2d'
 
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -417,11 +551,12 @@ function init() {
   const carMesh = buildCarMesh(); scene.add(carMesh);
 
   // track state
-  let world, road, selectedTrack = 0;
+  let world, road, trackPath2d, selectedTrack = 0;
   function loadTrack(idx) {
     selectedTrack = (idx + TRACKS.length) % TRACKS.length;
     const track = TRACKS[selectedTrack];
     world = buildWorld(track.control, CONFIG.samplesPerSegment, CONFIG.trackWidth);
+    trackPath2d = buildTrackPath(world);
     if (road) { scene.remove(road); road.geometry.dispose(); road.material.dispose(); }
     road = buildRoad(world); scene.add(road);
     return world;
@@ -441,10 +576,18 @@ function init() {
   function resize() {
     W = window.innerWidth; H = window.innerHeight;
     renderer.setSize(W, H);
+    canvas2d.width = W; canvas2d.height = H;
     hudCanvas.width = W; hudCanvas.height = H;
     camera.aspect = W / H; camera.updateProjectionMatrix();
   }
   window.addEventListener('resize', resize); resize();
+
+  function setView(mode) {
+    viewMode = mode;
+    canvas.style.display = mode === '3d' ? 'block' : 'none';
+    canvas2d.style.display = mode === '2d' ? 'block' : 'none';
+    camReady = false;
+  }
 
   // input
   const keyMap = {
@@ -469,21 +612,26 @@ function init() {
     clearKeys(); resetSim(); phase = 'racing';
   }
   function selectTrack(idx) {
-    if (phase !== 'menu') return;
+    if (phase !== 'menu' && phase !== 'paused') return;
     loadTrack(idx); state = makeState(world); state.world = world; state.lapStart = 0; state.now = 0;
-    resetSim();
+    resetSim(); clearKeys();
   }
 
   window.addEventListener('keydown', (e) => {
     if (keyMap[e.key]) { keys[keyMap[e.key]] = true; e.preventDefault(); }
-    if (phase === 'menu') {
+
+    // Track selector: in the menu and in the pause menu.
+    if (phase === 'menu' || phase === 'paused') {
       if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') { e.preventDefault(); selectTrack(selectedTrack - 1); }
       if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') { e.preventDefault(); selectTrack(selectedTrack + 1); }
     }
+
+    // 2D / 3D toggle, available everywhere.
+    if (e.key === 'v' || e.key === 'V') { e.preventDefault(); setView(viewMode === '3d' ? '2d' : '3d'); }
+
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      if (phase === 'menu' || phase === 'finished') restart();
-      else if (phase === 'paused') phase = 'racing';
+      if (phase === 'menu' || phase === 'finished' || phase === 'paused') restart();
     }
     if (e.key === 'r' || e.key === 'R') restart();
     if (e.key === 'p' || e.key === 'P') { if (phase === 'racing') phase = 'paused'; else if (phase === 'paused') phase = 'racing'; }
@@ -492,14 +640,13 @@ function init() {
   window.addEventListener('keyup', (e) => { if (keyMap[e.key]) { keys[keyMap[e.key]] = false; e.preventDefault(); } });
   window.addEventListener('blur', clearKeys);
 
-  // render (alpha = interpolation between last two physics steps)
-  function render(alpha, dt) {
+  // 3D view
+  function render3D(alpha, dt) {
     const car = state.car;
     const ix = prev.x + (car.x - prev.x) * alpha;
     const iz = prev.y + (car.y - prev.y) * alpha;
     const ia = lerpAngle(prev.angle, car.angle, alpha);
 
-    // place car at interpolated pose
     carMesh.position.set(ix, 0, iz);
     carMesh.rotation.y = -ia;
 
@@ -524,13 +671,57 @@ function init() {
     );
 
     renderer.render(scene, camera);
+  }
 
-    // HUD overlay
+  // 2D top-down view
+  function render2D(alpha) {
+    const car = state.car;
+    const ix = prev.x + (car.x - prev.x) * alpha;
+    const iz = prev.y + (car.y - prev.y) * alpha;
+    const ia = lerpAngle(prev.angle, car.angle, alpha);
+    const s = CONFIG.view2dScale;
+    const c = CONFIG.colors;
+
+    ctx2d.setTransform(1, 0, 0, 1, 0, 0);
+    ctx2d.clearRect(0, 0, W, H);
+    ctx2d.fillStyle = c.grass;
+    ctx2d.fillRect(0, 0, W, H);
+
+    ctx2d.save();
+    ctx2d.translate(W / 2, H / 2);
+    ctx2d.scale(s, s);
+    ctx2d.translate(-ix, -iz);
+
+    // grass speckle around the car
+    const cell = 90;
+    const halfW = W / (2 * s), halfH = H / (2 * s);
+    const x0 = Math.floor((ix - halfW) / cell) * cell;
+    const y0 = Math.floor((iz - halfH) / cell) * cell;
+    ctx2d.fillStyle = c.grassDark;
+    for (let gx = x0; gx < ix + halfW; gx += cell) {
+      for (let gy = y0; gy < iz + halfH; gy += cell) {
+        const h = Math.sin(gx * 12.9898 + gy * 78.233) * 43758.5453;
+        if (h - Math.floor(h) > 0.5) ctx2d.fillRect(gx + 18, gy + 18, 7, 7);
+      }
+    }
+
+    drawTrack2D(ctx2d, world, trackPath2d);
+    drawCar2D(ctx2d, ix, iz, ia, car.onTrack);
+    ctx2d.restore();
+  }
+
+  // render + HUD overlay (alpha = interpolation between last two physics steps)
+  function render(alpha, dt) {
+    if (viewMode === '2d') render2D(alpha);
+    else render3D(alpha, dt);
+
     hud.clearRect(0, 0, W, H);
     drawHUD(hud, W, H, state, phase);
+    hudText(hud, viewMode.toUpperCase(), W - 30, 50, 12, 'right', '#9fb3c8');
+
     if (phase === 'menu') drawTrackSelector(hud, W, H, selectedTrack);
-    else if (phase === 'paused') drawCenterText(hud, W, H, 'PAUSED', 'Press P or Enter to resume \u00b7 R to restart', '#fff');
-    else if (phase === 'finished') drawCenterText(hud, W, H, 'FINISH!', 'Total ' + fmtTime(state.finishTime) + ' \u00b7 Best lap ' + fmtTime(state.bestLap) + ' \u00b7 Press R to restart', '#ffd166');
+    else if (phase === 'paused') drawPauseMenu(hud, W, H, selectedTrack);
+    else if (phase === 'finished') drawCenterText(hud, W, H, 'FINISH!', 'Total ' + fmtTime(state.finishTime) + ' \u00b7 Best lap ' + fmtTime(state.bestLap) + ' \u00b7 Press R or Enter to restart', '#ffd166');
   }
 
   // loop
