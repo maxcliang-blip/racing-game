@@ -2,6 +2,21 @@
 
 All notable changes to HTML Racing.
 
+## [0.7.0] — 2026-12-03
+
+### Added
+- **Track barriers** around every circuit, rendered in both 3D and 2D.
+  - 3D: white wall ribbons with a red top rail, casting/receiving shadows.
+  - 2D: red/white barrier band around the asphalt.
+  - Collision: the car is kept inside the track, bounces off the wall, scrubs speed on hard impacts, and can scrape along the barrier through corners.
+- **In-game changelog screen.** Press `C` from the menu, pause menu, or mid-race.
+  - `↑`/`↓` (or `W`/`S`) scroll, `PageUp`/`PageDown` jump, `Home`/`End` jump to the ends.
+  - Close with `C`, `Esc`, or `Enter`.
+  - Opening it mid-race pauses the physics.
+
+### Changed
+- Menu and pause-menu help text now lists the changelog key.
+
 ## [0.6.0] — 2026-12-03
 
 ### Added
