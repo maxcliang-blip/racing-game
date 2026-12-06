@@ -2,6 +2,12 @@
 
 All notable changes to HTML Racing.
 
+## [0.11.1] — 2026-12-06
+
+### Fixed
+- The 3D chase camera no longer dips below the ramp surface while the car climbs quickly.
+  - Upward camera motion now follows much faster, and the camera is clamped to stay a safe clearance above the ramp or ground beneath it.
+
 ## [0.11.0] — 2026-12-06
 
 ### Added

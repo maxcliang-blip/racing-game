@@ -110,7 +110,9 @@ const CONFIG = {
   cameraLookAhead: 12,
   cameraLookHeight: 1.2,
   cameraYawResponse: 8,     // how quickly the chase camera's heading follows the car (1/s)
-  cameraHeightResponse: 6,  // how quickly the camera follows the car's height (1/s)
+  cameraHeightResponse: 6,  // how quickly the camera settles after drops / landings (1/s)
+  cameraRiseResponse: 24,   // fast upward follow so the camera never clips into a ramp (1/s)
+  cameraFloorClearance: 2.4,// minimum height above the ramp/ground under the camera
 
   // 2D view (top-down fallback)
   view2dScale: 0.8,
@@ -182,6 +184,12 @@ const CONTROL_POINTS = TRACKS[0].control;
 
 // In-game changelog (C from the menu, pause menu, or while racing).
 const CHANGELOG = [
+  {
+    version: '0.11.1', date: '2026-12-06',
+    items: [
+      'Fixed the chase camera dipping into ramps while climbing: it now follows upward motion much faster and is always kept above the ramp or ground under it.',
+    ],
+  },
   {
     version: '0.11.0', date: '2026-12-06',
     items: [
@@ -1865,21 +1873,28 @@ function init() {
     // Chase camera: smooth the camera's own yaw instead of its world position, so
     // the car stays centred and turns don't whip the view sideways. The camera
     // also rises with the car so ramps and jumps stay in frame.
-    const targetCamH = CONFIG.cameraHeight + ih * 0.8;
-    if (!camReady) {
-      camYaw = ia;
-      camH = targetCamH;
-      camReady = true;
-    } else {
-      camYaw = lerpAngle(camYaw, ia, 1 - Math.exp(-CONFIG.cameraYawResponse * dt));
-      camH += (targetCamH - camH) * (1 - Math.exp(-CONFIG.cameraHeightResponse * dt));
-    }
+    const firstFrame = !camReady;
+    if (firstFrame) camYaw = ia;
+    else camYaw = lerpAngle(camYaw, ia, 1 - Math.exp(-CONFIG.cameraYawResponse * dt));
+    camReady = true;
+
     const cfx = Math.cos(camYaw), cfz = Math.sin(camYaw);
-    camera.position.set(
-      ix - cfx * CONFIG.cameraBehind,
-      camH,
-      iz - cfz * CONFIG.cameraBehind
-    );
+    const camX = ix - cfx * CONFIG.cameraBehind;
+    const camZ = iz - cfz * CONFIG.cameraBehind;
+    // Never let the chase camera sink into the ramp (or the ground) when the car
+    // climbs quickly. Follow rises fast, but ease down gently after landings.
+    const camSurface = rampSurfaceAt(world, camX, camZ);
+    const camFloor = camSurface ? camSurface.height : 0;
+    const minCamH = camFloor + CONFIG.cameraFloorClearance;
+    const targetCamH = Math.max(CONFIG.cameraHeight + ih, minCamH);
+    if (firstFrame) {
+      camH = targetCamH;
+    } else {
+      const response = targetCamH > camH ? CONFIG.cameraRiseResponse : CONFIG.cameraHeightResponse;
+      camH += (targetCamH - camH) * (1 - Math.exp(-response * dt));
+      camH = Math.max(camH, minCamH);
+    }
+    camera.position.set(camX, camH, camZ);
     camera.lookAt(
       ix + cfx * CONFIG.cameraLookAhead,
       CONFIG.cameraLookHeight + ih * 0.9,
