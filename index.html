@@ -32,6 +32,7 @@
      Drift      : Space / Shift (or tap brake while turning)
      Start      : Enter / Space
      Track      : Left/Right in menu or pause menu (A/D also)
+     Lap count  : L in the menu (1 / 3 / 5 / 7)
      Restart    : R
      Pause      : P / Esc  (pause menu: choose track, Enter starts)
      View       : V  (toggle 2D / 3D)
@@ -113,6 +114,9 @@ const CONFIG = {
   },
 };
 
+// Lap counts offered in the menu (L cycles through them).
+const LAP_OPTIONS = [1, 3, 5, 7];
+
 // Closed-loop circuits. 2D control points -> 3D road (x, z). Add a track by pushing an object.
 const TRACKS = [
   {
@@ -148,6 +152,16 @@ const CONTROL_POINTS = TRACKS[0].control;
 
 // In-game changelog (C from the menu, pause menu, or while racing).
 const CHANGELOG = [
+  {
+    version: '0.10.0', date: '2026-12-06',
+    items: [
+      'Minimap in the bottom-left corner: track outline, your car, the start/finish line and the next checkpoint.',
+      'Next-checkpoint arrow in 3D when the gold gate is off to the side of the chase camera.',
+      '3-2-1-GO countdown at the start of every race; the car and lap timer stay locked until GO.',
+      'Best lap and best total times saved per track in localStorage, with totals kept for each lap count and shown in the menu and pause menu.',
+      'Lap count selector: press L in the menu to cycle through 1, 3, 5 and 7 laps.',
+    ],
+  },
   {
     version: '0.9.0', date: '2026-12-03',
     items: [
@@ -270,7 +284,14 @@ function buildWorld(control, samplesPerSegment, trackWidth) {
   const start = pts[0].slice();
   const next = pts[1 % N];
   const startAngle = Math.atan2(next[1] - start[1], next[0] - start[0]);
-  return { pts, segs, N, halfWidth: trackWidth / 2, checkpoints, checkpointAngles, start, startAngle };
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const p of pts) {
+    if (p[0] < minX) minX = p[0];
+    if (p[0] > maxX) maxX = p[0];
+    if (p[1] < minY) minY = p[1];
+    if (p[1] > maxY) maxY = p[1];
+  }
+  return { pts, segs, N, halfWidth: trackWidth / 2, checkpoints, checkpointAngles, start, startAngle, bounds: { minX, minY, maxX, maxY } };
 }
 
 function distToTrack(world, x, y) {
@@ -460,6 +481,54 @@ function fmtTime(s) {
 function lerpAngle(a, b, t) {
   const d = (((b - a + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
   return a + d * t;
+}
+
+function wrapAngle(a) {
+  return (((a + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+}
+
+// ---------------- Saved best times (per track, localStorage) ----------------
+
+const BESTS_KEY = 'html-racing.bests.v1';
+
+function loadBests() {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(BESTS_KEY);
+    if (!raw) return {};
+    const data = JSON.parse(raw);
+    return data && typeof data === 'object' ? data : {};
+  } catch (err) {
+    return {};
+  }
+}
+
+function saveBests(bests) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(BESTS_KEY, JSON.stringify(bests));
+  } catch (err) {
+    // Storage can be unavailable (private mode, quota); best times are optional.
+  }
+}
+
+function bestTotalFor(entry, laps) {
+  if (!entry || !entry.totals) return null;
+  const t = entry.totals[String(laps)];
+  return t == null ? null : t;
+}
+
+function updateBestEntry(entry, lap, total, laps) {
+  const b = entry || { lap: null, totals: {} };
+  if (!b.totals) b.totals = {};
+  let changed = false;
+  if (lap != null && (b.lap == null || lap < b.lap)) { b.lap = lap; changed = true; }
+  if (total != null) {
+    const key = String(laps);
+    const prev = b.totals[key];
+    if (prev == null || total < prev) { b.totals[key] = total; changed = true; }
+  }
+  return { entry: b, changed };
 }
 
 // ---------------- 3D scene ----------------
@@ -802,6 +871,155 @@ function drawHUD(ctx, W, H, state, phase) {
   ctx.restore();
 }
 
+function drawMinimap(ctx, W, H, state, phase) {
+  if (phase === 'menu') return;
+  const world = state.world;
+  if (!world || !world.bounds) return;
+
+  const size = Math.round(Math.max(118, Math.min(190, Math.min(W, H) * 0.24)));
+  const pad = 16;
+  const x = pad, y = H - pad - size;
+  if (y < 0) return;
+
+  const b = world.bounds;
+  const margin = world.halfWidth + 30;
+  const ww = Math.max(1, b.maxX - b.minX + margin * 2);
+  const wh = Math.max(1, b.maxY - b.minY + margin * 2);
+  const inner = size - 18;
+  const scale = Math.min(inner / ww, inner / wh);
+  const cx = (b.minX + b.maxX) / 2, cy = (b.minY + b.maxY) / 2;
+  const toX = (wx) => x + size / 2 + (wx - cx) * scale;
+  const toY = (wy) => y + size / 2 + (wy - cy) * scale;
+  const half = world.halfWidth;
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  roundRect(ctx, x, y, size, size, 10); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.18)'; ctx.lineWidth = 1.5; ctx.stroke();
+
+  ctx.save();
+  roundRect(ctx, x, y, size, size, 10); ctx.clip();
+
+  // Track ribbon (light edge + dark asphalt) with a faint centre line.
+  const pts = world.pts;
+  ctx.beginPath();
+  for (let i = 0; i < pts.length; i++) {
+    const px = toX(pts[i][0]), py = toY(pts[i][1]);
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  const roadW = Math.max(3, Math.min(15, half * 2 * scale));
+  ctx.strokeStyle = 'rgba(225,235,245,0.5)'; ctx.lineWidth = roadW + 2; ctx.stroke();
+  ctx.strokeStyle = 'rgba(48,54,63,0.95)'; ctx.lineWidth = roadW; ctx.stroke();
+  if (roadW > 6) {
+    ctx.setLineDash([3, 4]);
+    ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Start/finish line.
+  const sa = world.startAngle;
+  const snx = -Math.sin(sa), sny = Math.cos(sa);
+  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.5; ctx.lineCap = 'butt';
+  ctx.beginPath();
+  ctx.moveTo(toX(world.start[0] - snx * half), toY(world.start[1] - sny * half));
+  ctx.lineTo(toX(world.start[0] + snx * half), toY(world.start[1] + sny * half));
+  ctx.stroke();
+
+  // Next checkpoint: gold dot with a soft ring.
+  const cp = world.checkpoints[state.nextCp];
+  if (cp) {
+    const cpx = toX(cp[0]), cpy = toY(cp[1]);
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath(); ctx.arc(cpx, cpy, 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,209,102,0.55)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(cpx, cpy, 8, 0, Math.PI * 2); ctx.stroke();
+  }
+
+  // Car arrow, rotated to its heading.
+  const car = state.car;
+  ctx.save();
+  ctx.translate(toX(car.x), toY(car.y));
+  ctx.rotate(car.angle);
+  ctx.beginPath();
+  ctx.moveTo(8, 0); ctx.lineTo(-5, 5); ctx.lineTo(-3, 0); ctx.lineTo(-5, -5);
+  ctx.closePath();
+  ctx.fillStyle = '#e63946'; ctx.fill();
+  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.restore();
+
+  ctx.restore();
+  ctx.restore();
+}
+
+function drawNextArrow(ctx, W, H, rel) {
+  if (rel == null || Math.abs(rel) < 0.55) return;
+  const x = W / 2;
+  const y = Math.max(96, H * 0.2);
+  const pulse = 0.9 + 0.1 * Math.sin(Date.now() * 0.006);
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.beginPath(); ctx.arc(x, y, 27, 0, Math.PI * 2); ctx.fill();
+
+  ctx.translate(x, y);
+  ctx.rotate(rel); // positive rel = checkpoint is to the right
+  ctx.scale(pulse, pulse);
+  ctx.beginPath();
+  ctx.moveTo(0, -17); ctx.lineTo(12, 7); ctx.lineTo(4, 4); ctx.lineTo(4, 15);
+  ctx.lineTo(-4, 15); ctx.lineTo(-4, 4); ctx.lineTo(-12, 7);
+  ctx.closePath();
+  ctx.fillStyle = '#ffd166'; ctx.fill();
+  ctx.strokeStyle = '#7a4b00'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.restore();
+
+  ctx.save();
+  ctx.font = 'bold 11px system-ui, Arial, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  ctx.fillStyle = '#ffd166';
+  ctx.fillText('NEXT', x, y + 31);
+  ctx.restore();
+}
+
+function drawCountdown(ctx, W, H, t) {
+  const n = Math.max(1, Math.ceil(t));
+  const frac = Math.max(0, Math.min(1, t - Math.floor(t)));
+  const scale = 1 + 0.14 * (1 - frac);
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(10,14,20,0.28)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = 'bold 20px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee';
+  ctx.fillText('GET READY', W / 2, H / 2 - 128);
+
+  ctx.save();
+  ctx.translate(W / 2, H / 2);
+  ctx.scale(scale, scale);
+  ctx.font = 'bold 140px system-ui, Arial, sans-serif';
+  ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillText(n, 5, 6);
+  ctx.fillStyle = '#ffd166'; ctx.fillText(n, 0, 0);
+  ctx.restore();
+
+  ctx.font = '16px system-ui, Arial, sans-serif'; ctx.fillStyle = '#9fb3c8';
+  ctx.fillText('Lap timer starts at GO', W / 2, H / 2 + 118);
+  ctx.restore();
+}
+
+function drawGo(ctx, W, H, flash) {
+  const p = Math.max(0, Math.min(1, flash / 0.8));
+  const scale = 1.15 - p * 0.15;
+
+  ctx.save();
+  ctx.globalAlpha = p;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.translate(W / 2, H / 2);
+  ctx.scale(scale, scale);
+  ctx.font = 'bold 132px system-ui, Arial, sans-serif';
+  ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillText('GO!', 5, 6);
+  ctx.fillStyle = '#7bd88f'; ctx.fillText('GO!', 0, 0);
+  ctx.restore();
+}
+
 function drawCenterText(ctx, W, H, title, subtitle, accent) {
   ctx.save();
   ctx.fillStyle = 'rgba(10,14,20,0.62)'; ctx.fillRect(0, 0, W, H);
@@ -811,42 +1029,71 @@ function drawCenterText(ctx, W, H, title, subtitle, accent) {
   ctx.restore();
 }
 
-function drawTrackSelector(ctx, W, H, selected) {
+function drawTrackSelector(ctx, W, H, selected, bests) {
   ctx.save();
-  ctx.fillStyle = 'rgba(10,14,20,0.72)'; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(10,14,20,0.78)'; ctx.fillRect(0, 0, W, H);
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = 'bold 56px system-ui, Arial, sans-serif'; ctx.fillStyle = '#ffd166'; ctx.fillText('HTML RACING', W / 2, H / 2 - 110);
-  ctx.font = 'bold 22px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee'; ctx.fillText('Choose a track', W / 2, H / 2 - 56);
-  const n = TRACKS.length, startY = H / 2 - 14, gap = 38;
+  ctx.font = 'bold 56px system-ui, Arial, sans-serif'; ctx.fillStyle = '#ffd166'; ctx.fillText('HTML RACING', W / 2, H / 2 - 132);
+  ctx.font = 'bold 22px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee'; ctx.fillText('Choose a track', W / 2, H / 2 - 84);
+
+  const selBest = (bests && bests[TRACKS[selected].id]) || {};
+  ctx.font = '15px system-ui, Arial, sans-serif'; ctx.fillStyle = '#9fb3c8';
+  ctx.fillText('Best lap ' + fmtTime(selBest.lap) + '  \u00b7  Best ' + CONFIG.totalLaps + '-lap total ' + fmtTime(bestTotalFor(selBest, CONFIG.totalLaps)), W / 2, H / 2 - 58);
+
+  const n = TRACKS.length, startY = H / 2 - 22, gap = 42;
   for (let i = 0; i < n; i++) {
-    const sel = i === selected;
-    ctx.font = (sel ? 'bold 24px' : '20px') + ' system-ui, Arial, sans-serif';
-    ctx.fillStyle = sel ? '#ffd166' : '#dfe6ee';
-    ctx.fillText((sel ? '\u25b6 ' : '   ') + TRACKS[i].name, W / 2, startY + i * gap);
+    const isSel = i === selected;
+    const b = (bests && bests[TRACKS[i].id]) || {};
+    ctx.font = (isSel ? 'bold 24px' : '20px') + ' system-ui, Arial, sans-serif';
+    ctx.fillStyle = isSel ? '#ffd166' : '#dfe6ee';
+    ctx.textAlign = 'center';
+    ctx.fillText((isSel ? '\u25b6 ' : '   ') + TRACKS[i].name, W / 2 - 60, startY + i * gap);
+    ctx.font = 'bold 15px system-ui, Arial, sans-serif';
+    ctx.fillStyle = isSel ? '#ffd166' : '#9fb3c8';
+    ctx.textAlign = 'right';
+    ctx.fillText(b.lap != null ? fmtTime(b.lap) : '--:--.--', W / 2 + 150, startY + i * gap);
   }
+
+  ctx.textAlign = 'center';
+  const bottom = startY + n * gap + 24;
   ctx.font = '18px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee';
-  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start \u00b7 W/\u2191 accel \u00b7 S/\u2193 brake \u00b7 A/D steer \u00b7 Space drift \u00b7 ' + CONFIG.totalLaps + ' laps', W / 2, startY + n * gap + 20);
-  ctx.fillStyle = '#9fb3c8';
-  ctx.fillText('P/Esc pause \u00b7 V 2D/3D \u00b7 Space/Shift drift \u00b7 C changelog \u00b7 H help', W / 2, startY + n * gap + 48);
+  ctx.fillText('\u2190/\u2192 choose \u00b7 L lap count: ' + CONFIG.totalLaps + ' \u00b7 Enter start \u00b7 V 2D/3D', W / 2, bottom);
+  ctx.font = '15px system-ui, Arial, sans-serif'; ctx.fillStyle = '#9fb3c8';
+  ctx.fillText('W/\u2191 accel \u00b7 S/\u2193 brake \u00b7 A/D steer \u00b7 Space/Shift drift \u00b7 P/Esc pause \u00b7 C changelog \u00b7 H help', W / 2, bottom + 27);
   ctx.restore();
 }
 
-function drawPauseMenu(ctx, W, H, selected) {
+function drawPauseMenu(ctx, W, H, selected, bests) {
   ctx.save();
   ctx.fillStyle = 'rgba(10,14,20,0.74)'; ctx.fillRect(0, 0, W, H);
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = 'bold 52px system-ui, Arial, sans-serif'; ctx.fillStyle = '#ffffff'; ctx.fillText('PAUSED', W / 2, H / 2 - 110);
-  ctx.font = 'bold 20px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee'; ctx.fillText('Switch track', W / 2, H / 2 - 58);
-  const n = TRACKS.length, startY = H / 2 - 16, gap = 36;
+  ctx.font = 'bold 52px system-ui, Arial, sans-serif'; ctx.fillStyle = '#ffffff'; ctx.fillText('PAUSED', W / 2, H / 2 - 134);
+  ctx.font = 'bold 20px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee'; ctx.fillText('Switch track', W / 2, H / 2 - 86);
+
+  const selBest = (bests && bests[TRACKS[selected].id]) || {};
+  ctx.font = '15px system-ui, Arial, sans-serif'; ctx.fillStyle = '#9fb3c8';
+  ctx.fillText('Best lap ' + fmtTime(selBest.lap) + '  \u00b7  Best ' + CONFIG.totalLaps + '-lap total ' + fmtTime(bestTotalFor(selBest, CONFIG.totalLaps)), W / 2, H / 2 - 60);
+
+  const n = TRACKS.length, startY = H / 2 - 24, gap = 40;
   for (let i = 0; i < n; i++) {
-    const sel = i === selected;
-    ctx.font = (sel ? 'bold 24px' : '20px') + ' system-ui, Arial, sans-serif';
-    ctx.fillStyle = sel ? '#ffd166' : '#dfe6ee';
-    ctx.fillText((sel ? '\u25b6 ' : '   ') + TRACKS[i].name, W / 2, startY + i * gap);
+    const isSel = i === selected;
+    const b = (bests && bests[TRACKS[i].id]) || {};
+    ctx.font = (isSel ? 'bold 24px' : '20px') + ' system-ui, Arial, sans-serif';
+    ctx.fillStyle = isSel ? '#ffd166' : '#dfe6ee';
+    ctx.textAlign = 'center';
+    ctx.fillText((isSel ? '\u25b6 ' : '   ') + TRACKS[i].name, W / 2 - 60, startY + i * gap);
+    ctx.font = 'bold 15px system-ui, Arial, sans-serif';
+    ctx.fillStyle = isSel ? '#ffd166' : '#9fb3c8';
+    ctx.textAlign = 'right';
+    ctx.fillText(b.lap != null ? fmtTime(b.lap) : '--:--.--', W / 2 + 150, startY + i * gap);
   }
+
+  ctx.textAlign = 'center';
   const bottom = startY + n * gap + 22;
   ctx.font = '17px system-ui, Arial, sans-serif'; ctx.fillStyle = '#dfe6ee';
-  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter start \u00b7 P/Esc pause/resume \u00b7 R restart \u00b7 V 2D/3D \u00b7 C changelog \u00b7 H help', W / 2, bottom);
+  ctx.fillText('\u2190/\u2192 choose \u00b7 Enter restart \u00b7 P/Esc resume \u00b7 ' + CONFIG.totalLaps + ' laps', W / 2, bottom);
+  ctx.font = '15px system-ui, Arial, sans-serif'; ctx.fillStyle = '#9fb3c8';
+  ctx.fillText('R restart \u00b7 V 2D/3D \u00b7 C changelog \u00b7 H help', W / 2, bottom + 25);
   ctx.restore();
 }
 
@@ -954,7 +1201,7 @@ const HELP_SECTIONS = [
   {
     heading: 'GOAL',
     lines: [
-      '\u2022 Complete 3 laps as fast as you can. Checkpoints must be crossed in order, and the start/finish line counts the lap.',
+      '\u2022 Complete the chosen number of laps (set it with L in the menu) as fast as you can. Checkpoints must be crossed in order, and the start/finish line counts the lap.',
     ],
   },
   {
@@ -965,6 +1212,7 @@ const HELP_SECTIONS = [
       '\u2022 Steer: A D / Left Right',
       '\u2022 Handbrake drift: Space / Shift (or tap brake while turning)',
       '\u2022 Switch 2D / 3D: V',
+      '\u2022 Lap count: L in the menu (1 / 3 / 5 / 7)',
       '\u2022 Pause / resume: P / Esc',
       '\u2022 Restart race: R',
       '\u2022 Changelog: C',
@@ -985,7 +1233,10 @@ const HELP_SECTIONS = [
     lines: [
       '\u2022 Brake before the corner, then accelerate out.',
       '\u2022 Use the full track width. Walls keep you in, but scraping them costs time.',
+      '\u2022 Every race starts with a 3-2-1-GO countdown; the lap timer starts at GO.',
       '\u2022 The gold gate/line marks the next checkpoint; the HUD also shows lap, time, speed and DRIFT.',
+      '\u2022 The minimap shows the track, your car, the start line and the next checkpoint.',
+      '\u2022 In 3D, an arrow points out the next checkpoint when it is off to the side.',
     ],
   },
   {
@@ -993,6 +1244,8 @@ const HELP_SECTIONS = [
     lines: [
       '\u2022 V switches between the 3D chase camera and the 2D top-down view at any time.',
       '\u2022 P or Esc opens the pause menu to switch tracks, restart, or resume.',
+      '\u2022 L cycles the lap count between 1, 3, 5 and 7 from the menu.',
+      '\u2022 Best lap and best total times are saved per track and lap count in this browser.',
       '\u2022 C opens the changelog; H opens this guide.',
     ],
   },
@@ -1076,6 +1329,12 @@ function init() {
   let changelogOpen = false;
   let helpOpen = false;
   let state = makeState(world); state.world = world;
+  let bests = loadBests();
+  let countdownT = 0;
+  let goFlash = 0;
+  let pausedFrom = 'racing';
+  let restartOnResume = false;
+  let nextArrowRel = null;
   let W = 0, H = 0;
 
   // Fixed-timestep physics + render interpolation = smooth motion at any refresh rate.
@@ -1120,12 +1379,42 @@ function init() {
   function restart() {
     loadTrack(selectedTrack);
     state = makeState(world); state.world = world; state.lapStart = 0; state.now = 0;
-    clearKeys(); resetSim(); phase = 'racing';
+    clearKeys(); resetSim();
+    countdownT = 3; goFlash = 0; pausedFrom = 'racing'; restartOnResume = false; phase = 'countdown';
   }
   function selectTrack(idx) {
     if (phase !== 'menu' && phase !== 'paused') return;
     loadTrack(idx); state = makeState(world); state.world = world; state.lapStart = 0; state.now = 0;
     resetSim(); clearKeys();
+    if (phase === 'paused') restartOnResume = true;
+  }
+
+  function recordBests() {
+    const id = TRACKS[selectedTrack].id;
+    const lastLap = state.lapTimes.length ? state.lapTimes[state.lapTimes.length - 1] : null;
+    const total = state.finished ? state.finishTime : null;
+    const res = updateBestEntry(bests[id], lastLap, total, CONFIG.totalLaps);
+    bests[id] = res.entry;
+    if (res.changed) saveBests(bests);
+  }
+
+  function cycleLaps() {
+    const i = LAP_OPTIONS.indexOf(CONFIG.totalLaps);
+    CONFIG.totalLaps = LAP_OPTIONS[(i + 1) % LAP_OPTIONS.length];
+  }
+
+  function togglePause() {
+    if (phase === 'paused') {
+      if (restartOnResume) {
+        restartOnResume = false;
+        countdownT = 3; goFlash = 0; pausedFrom = 'racing'; phase = 'countdown';
+      } else {
+        phase = pausedFrom;
+      }
+    } else if (phase === 'racing' || phase === 'countdown') {
+      pausedFrom = phase;
+      phase = 'paused';
+    }
   }
 
   window.addEventListener('keydown', (e) => {
@@ -1185,6 +1474,11 @@ function init() {
       if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') { e.preventDefault(); selectTrack(selectedTrack + 1); }
     }
 
+    // Lap count is changed from the menu only, so it can't surprise you mid-race.
+    if (phase === 'menu' && (e.key === 'l' || e.key === 'L')) {
+      e.preventDefault(); cycleLaps();
+    }
+
     // 2D / 3D toggle, available everywhere.
     if (e.key === 'v' || e.key === 'V') { e.preventDefault(); setView(viewMode === '3d' ? '2d' : '3d'); }
 
@@ -1201,8 +1495,7 @@ function init() {
     if (e.key === 'r' || e.key === 'R') restart();
     if (e.key === 'p' || e.key === 'P' || e.key === 'Escape') {
       e.preventDefault();
-      if (phase === 'racing') phase = 'paused';
-      else if (phase === 'paused') phase = 'racing';
+      togglePause();
     }
   });
   window.addEventListener('keyup', (e) => { if (keyMap[e.key]) { keys[keyMap[e.key]] = false; e.preventDefault(); } });
@@ -1237,6 +1530,10 @@ function init() {
       CONFIG.cameraLookHeight,
       iz + cfz * CONFIG.cameraLookAhead
     );
+
+    // Bearing of the next checkpoint relative to the camera heading (HUD arrow).
+    const cp = state.world.checkpoints[state.nextCp];
+    nextArrowRel = cp ? wrapAngle(Math.atan2(cp[1] - car.y, cp[0] - car.x) - camYaw) : null;
 
     // Highlight the next checkpoint gate and pulse it gently.
     if (checkpointMats) {
@@ -1297,9 +1594,17 @@ function init() {
     hud.clearRect(0, 0, W, H);
     drawHUD(hud, W, H, state, phase);
     hudText(hud, viewMode.toUpperCase(), W - 30, 50, 12, 'right', '#9fb3c8');
+    drawMinimap(hud, W, H, state, phase);
 
-    if (phase === 'menu') drawTrackSelector(hud, W, H, selectedTrack);
-    else if (phase === 'paused') drawPauseMenu(hud, W, H, selectedTrack);
+    if (viewMode === '3d' && phase === 'racing' && !changelogOpen && !helpOpen) {
+      drawNextArrow(hud, W, H, nextArrowRel);
+    }
+
+    if (phase === 'countdown') drawCountdown(hud, W, H, countdownT);
+    else if (phase === 'racing' && goFlash > 0) drawGo(hud, W, H, goFlash);
+
+    if (phase === 'menu') drawTrackSelector(hud, W, H, selectedTrack, bests);
+    else if (phase === 'paused') drawPauseMenu(hud, W, H, selectedTrack, bests);
     else if (phase === 'finished') drawCenterText(hud, W, H, 'FINISH!', 'Total ' + fmtTime(state.finishTime) + ' \u00b7 Best lap ' + fmtTime(state.bestLap) + ' \u00b7 Press R or Enter to restart', '#ffd166');
 
     if (helpOpen) drawHelp(hud, W, H);
@@ -1311,6 +1616,19 @@ function init() {
   function frame(t) {
     let dt = 0; if (lastT != null) dt = Math.min(0.1, (t - lastT) / 1000); lastT = t;
 
+    if (phase === 'countdown' && !changelogOpen && !helpOpen) {
+      countdownT -= dt;
+      if (countdownT <= 0) {
+        countdownT = 0;
+        phase = 'racing';
+        goFlash = 0.8;
+        acc = 0;
+        resetSim();
+      }
+    } else if (phase === 'racing' && goFlash > 0 && !changelogOpen && !helpOpen) {
+      goFlash = Math.max(0, goFlash - dt);
+    }
+
     if (phase === 'racing' && !changelogOpen && !helpOpen) {
       acc += dt;
       let steps = 0;
@@ -1319,10 +1637,13 @@ function init() {
         prev.x = state.car.x; prev.y = state.car.y; prev.angle = state.car.angle;
         state.now += PHYS_STEP;
         stepCar(state.car, keys, PHYS_STEP, world);
-        updateProgress(state, state.car, world.checkpoints);
+        const progress = updateProgress(state, state.car, world.checkpoints);
+        if (progress === 'lap') recordBests();
         acc -= PHYS_STEP; steps++;
         if (!state.finished && state.laps >= CONFIG.totalLaps) {
-          state.finished = true; state.finishTime = state.now; phase = 'finished'; break;
+          state.finished = true; state.finishTime = state.now;
+          recordBests();
+          phase = 'finished'; break;
         }
       }
       if (steps >= 12) acc = 0; // avoid spiral-of-death after a stall
@@ -1345,9 +1666,10 @@ if (typeof document !== 'undefined') {
 // Expose pure pieces for testing in non-browser environments.
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    CONFIG, TRACKS, CONTROL_POINTS, CHANGELOG,
+    CONFIG, TRACKS, CONTROL_POINTS, CHANGELOG, LAP_OPTIONS,
     catmullRom, buildTrackPoints, pointSegDist, buildWorld, distToTrack, nearestTrack,
-    makeCar, stepCar, makeState, updateProgress, fmtTime,
+    makeCar, stepCar, makeState, updateProgress, fmtTime, wrapAngle,
+    loadBests, saveBests, bestTotalFor, updateBestEntry,
   };
 }
 </script>

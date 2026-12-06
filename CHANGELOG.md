@@ -2,6 +2,24 @@
 
 All notable changes to HTML Racing.
 
+## [0.10.0] — 2026-12-06
+
+### Added
+- **Minimap** in the bottom-left corner while racing or paused.
+  - Track outline, your car, the start/finish line and the next checkpoint (gold).
+- **Next-checkpoint arrow** in the 3D chase camera, shown when the next gate is off to the side.
+- **3-2-1-GO countdown** at the start of every race.
+  - The car and lap timer stay locked until `GO`; a short `GO!` flash follows.
+  - Pausing during the countdown freezes it.
+- **Saved best times** per track, stored in `localStorage`.
+  - Best lap is shown next to each track in the menu and pause menu; the selected track's best lap and best total appear under the title.
+  - Totals are kept separately for each lap count (1/3/5/7); the selected track's best lap and best total also appear under the menu title.
+- **Lap count selector.** Press `L` in the menu to cycle through 1, 3, 5 and 7 laps.
+
+### Changed
+- Help dialog now covers the countdown, minimap, checkpoint arrow, saved times and lap selector.
+- Menu and pause-menu footers now show the lap count and the new keys.
+
 ## [0.9.0] — 2026-12-03
 
 ### Added
