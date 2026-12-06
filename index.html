@@ -88,6 +88,19 @@ const CONFIG = {
   wallBounce: 0.18,         // fraction of impact speed bounced back
   wallFriction: 0.5,        // tangential speed scrubbed on a hard hit (0 = none)
 
+  // Ramps / jumps
+  ramp: {
+    gravity: 220,             // downward acceleration while airborne (units/s^2)
+    launchBoost: 1.15,        // extra upward kick when leaving the lip
+    maxLaunch: 170,           // clamp on vertical launch speed
+    airTurn: 0.35,            // fraction of steering authority in the air
+    airGrip: 0.18,            // fraction of lateral grip in the air
+    airAccel: 0.25,           // fraction of throttle/brake in the air
+    landingScrub: 0.05,       // base fraction of speed lost on landing
+    landingScrubPerImpact: 0.0004,
+    maxLandingScrub: 0.16,
+  },
+
   samplesPerSegment: 18,
 
   // 3D world scale relative to 2D physics units.
@@ -97,6 +110,7 @@ const CONFIG = {
   cameraLookAhead: 12,
   cameraLookHeight: 1.2,
   cameraYawResponse: 8,     // how quickly the chase camera's heading follows the car (1/s)
+  cameraHeightResponse: 6,  // how quickly the camera follows the car's height (1/s)
 
   // 2D view (top-down fallback)
   view2dScale: 0.8,
@@ -125,12 +139,20 @@ const TRACKS = [
       [   0, -560], [ 820, -520], [ 880,    0], [ 820,  520],
       [   0,  560], [-820,  520], [-880,    0], [-820, -520],
     ],
+    ramps: [
+      { start: 0.035, end: 0.105, height: 24 },
+      { start: 0.535, end: 0.605, height: 24 },
+    ],
   },
   {
     id: 'oval', name: 'Oval',
     control: [
       [   0, -520], [ 680, -500], [ 900,    0], [ 680,  500],
       [   0,  520], [-680,  500], [-900,    0], [-680, -500],
+    ],
+    ramps: [
+      { start: 0.04, end: 0.11, height: 22 },
+      { start: 0.54, end: 0.61, height: 26 },
     ],
   },
   {
@@ -139,6 +161,10 @@ const TRACKS = [
       [   0, -420], [ 700, -400], [ 820,    0], [ 700,  400],
       [   0,  420], [-700,  400], [-820,    0], [-700, -400],
     ],
+    ramps: [
+      { start: 0.035, end: 0.105, height: 22 },
+      { start: 0.535, end: 0.605, height: 22 },
+    ],
   },
   {
     id: 'diamond', name: 'Diamond',
@@ -146,12 +172,26 @@ const TRACKS = [
       [   0, -560], [ 640, -320], [ 800,    0], [ 640,  320],
       [   0,  560], [-640,  320], [-800,    0], [-640, -320],
     ],
+    ramps: [
+      { start: 0.035, end: 0.105, height: 26 },
+      { start: 0.535, end: 0.605, height: 26 },
+    ],
   },
 ];
 const CONTROL_POINTS = TRACKS[0].control;
 
 // In-game changelog (C from the menu, pause menu, or while racing).
 const CHANGELOG = [
+  {
+    version: '0.11.0', date: '2026-12-06',
+    items: [
+      'Ramps on every track: two orange/gold launch ramps per lap, placed in the first half and on the back straight.',
+      'Ramp physics: the car rides up the wedge, launches off the lip and falls under gravity, with reduced steering, grip and throttle while airborne.',
+      'Landing scrubs a little speed based on impact; land straight to keep your momentum. The HUD shows AIR while off the ground.',
+      '3D ramps are solid wedge meshes with banded surfaces, side walls and white edge rails; 2D shows striped bands and chevrons.',
+      'The chase camera rises and tilts with the car so jumps stay in frame, and the minimap marks ramps in orange.',
+    ],
+  },
   {
     version: '0.10.0', date: '2026-12-06',
     items: [
@@ -267,10 +307,17 @@ function pointSegDist(px, py, ax, ay, bx, by) {
   return Math.hypot(px - cx, py - cy);
 }
 
-function buildWorld(control, samplesPerSegment, trackWidth) {
+function buildWorld(control, samplesPerSegment, trackWidth, rampSpecs) {
   const pts = buildTrackPoints(control, samplesPerSegment);
   const N = pts.length; const segs = [];
-  for (let i = 0; i < N; i++) { const a = pts[i], b = pts[(i + 1) % N]; segs.push([a[0], a[1], b[0], b[1]]); }
+  const cum = new Array(N);
+  let totalLength = 0;
+  for (let i = 0; i < N; i++) {
+    const a = pts[i], b = pts[(i + 1) % N];
+    segs.push([a[0], a[1], b[0], b[1]]);
+    cum[i] = totalLength;
+    totalLength += Math.hypot(b[0] - a[0], b[1] - a[1]);
+  }
   const cpCount = Math.max(2, CONFIG.checkpointCount);
   const k = Math.max(1, Math.floor(N / cpCount));
   const checkpoints = [];
@@ -291,7 +338,27 @@ function buildWorld(control, samplesPerSegment, trackWidth) {
     if (p[1] < minY) minY = p[1];
     if (p[1] > maxY) maxY = p[1];
   }
-  return { pts, segs, N, halfWidth: trackWidth / 2, checkpoints, checkpointAngles, start, startAngle, bounds: { minX, minY, maxX, maxY } };
+
+  const ramps = [];
+  for (const spec of rampSpecs || []) {
+    const i0 = Math.max(0, Math.min(N - 2, Math.floor((spec.start || 0) * N)));
+    const i1 = Math.max(i0 + 1, Math.min(N - 1, Math.ceil((spec.end || 0) * N)));
+    const startS = cum[i0], endS = cum[i1];
+    const length = endS - startS;
+    if (length <= 0 || !(spec.height > 0)) continue;
+    ramps.push({
+      i0, i1, startS, endS, length,
+      height: spec.height,
+      halfWidth: (trackWidth / 2) * (spec.width == null ? 0.98 : spec.width),
+      start: pts[i0].slice(),
+      end: pts[i1].slice(),
+    });
+  }
+
+  return {
+    pts, segs, N, halfWidth: trackWidth / 2, checkpoints, checkpointAngles,
+    start, startAngle, bounds: { minX, minY, maxX, maxY }, cum, totalLength, ramps,
+  };
 }
 
 function distToTrack(world, x, y) {
@@ -301,31 +368,64 @@ function distToTrack(world, x, y) {
 // Closest point on the track centreline, plus the outward unit normal.
 function nearestTrack(world, x, y) {
   let bestD2 = Infinity, bx = x, by = y;
+  let bestSeg = 0, bestT = 0, bestLen = 0;
   const segs = world.segs;
   for (let i = 0; i < segs.length; i++) {
     const s = segs[i];
     const dx = s[2] - s[0], dy = s[3] - s[1];
     const len2 = dx * dx + dy * dy;
+    const len = Math.sqrt(len2);
     let t = len2 > 0 ? ((x - s[0]) * dx + (y - s[1]) * dy) / len2 : 0;
     t = Math.max(0, Math.min(1, t));
     const cx = s[0] + t * dx, cy = s[1] + t * dy;
     const d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
-    if (d2 < bestD2) { bestD2 = d2; bx = cx; by = cy; }
+    if (d2 < bestD2) {
+      bestD2 = d2; bx = cx; by = cy; bestSeg = i; bestT = t; bestLen = len;
+    }
   }
   const d = Math.sqrt(bestD2);
   let nx = 0, ny = 0;
   if (d > 1e-6) { nx = (x - bx) / d; ny = (y - by) / d; }
-  return { d, x: bx, y: by, nx, ny };
+  const s = world.cum ? world.cum[bestSeg] + bestT * bestLen : 0;
+  return { d, x: bx, y: by, nx, ny, s, seg: bestSeg, t: bestT };
+}
+
+// Height of the ramp surface under a world position, or null on flat road.
+function rampSurfaceAt(world, x, y) {
+  const ramps = world.ramps || [];
+  if (!ramps.length) return null;
+  const near = nearestTrack(world, x, y);
+  for (const ramp of ramps) {
+    if (near.d > ramp.halfWidth) continue;
+    if (near.s < ramp.startS || near.s > ramp.endS) continue;
+    const frac = Math.max(0, Math.min(1, (near.s - ramp.startS) / ramp.length));
+    return { ramp, frac, height: ramp.height * frac };
+  }
+  return null;
+}
+
+// Perpendicular (normal) of the track centreline at sample i.
+function trackNormalAt(world, i) {
+  const N = world.N;
+  const prev = world.pts[(i - 1 + N) % N], next = world.pts[(i + 1) % N];
+  let dx = next[0] - prev[0], dy = next[1] - prev[1];
+  const len = Math.hypot(dx, dy) || 1;
+  return [-dy / len, dx / len];
 }
 
 // ---------------- Car physics (pure; 2D world, y -> z) ----------------
 
 function makeCar(world) {
-  return { x: world.start[0], y: world.start[1], angle: world.startAngle, vx: 0, vy: 0, steer: 0, drift: 0, driftLatch: false, driftPower: 1, slip: 0, onTrack: true };
+  return {
+    x: world.start[0], y: world.start[1], angle: world.startAngle,
+    vx: 0, vy: 0, steer: 0, drift: 0, driftLatch: false, driftPower: 1, slip: 0,
+    onTrack: true, h: 0, vh: 0, airborne: false,
+  };
 }
 
 function stepCar(car, input, dt, world) {
   const speed = Math.hypot(car.vx, car.vy);
+  const airborne = !!car.airborne;
 
   // Ease the steering input instead of slamming between -1/0/+1. A quick tap
   // now nudges the car rather than snapping the heading sideways.
@@ -348,7 +448,7 @@ function stepCar(car, input, dt, world) {
   } else if (input.back && speed > CONFIG.drift.minSpeed && Math.abs(car.steer) > 0.3) {
     car.driftLatch = true;
     car.driftPower = 0.65; // a brake tap is a lighter kick than the handbrake
-  } else if (car.driftLatch && (!car.onTrack || Math.abs(car.steer) < 0.25 || speed < CONFIG.drift.minSpeed * 0.55)) {
+  } else if (car.driftLatch && (!car.onTrack || airborne || Math.abs(car.steer) < 0.25 || speed < CONFIG.drift.minSpeed * 0.55)) {
     car.driftLatch = false;
   }
   const driftTarget = car.driftLatch ? (car.driftPower || 1) : 0;
@@ -365,7 +465,7 @@ function stepCar(car, input, dt, world) {
     CONFIG.steerRate * (1 + drift * CONFIG.drift.turnBoost),
     (CONFIG.maxLateralAccel * (1 + drift * CONFIG.drift.lateralBoost)) / Math.max(speed, 1)
   );
-  const turnScale = car.onTrack ? 1 : 0.6;
+  const turnScale = (car.onTrack ? 1 : 0.6) * (airborne ? CONFIG.ramp.airTurn : 1);
   car.angle += car.steer * turnLimit * steerGrip * dt * turnScale;
 
   // Arcade drift assist: past maxSlip the nose is gently pulled back toward the
@@ -382,8 +482,9 @@ function stepCar(car, input, dt, world) {
   let vLat = -car.vx * fy + car.vy * fx;
 
   let a = 0;
-  if (input.forward) a += CONFIG.accel;
-  if (input.back) a -= (vF > 10 ? CONFIG.brake : CONFIG.accel * 0.6);
+  const traction = airborne ? CONFIG.ramp.airAccel : 1;
+  if (input.forward) a += CONFIG.accel * traction;
+  if (input.back) a -= (vF > 10 ? CONFIG.brake : CONFIG.accel * 0.6) * traction;
   vF += a * dt;
   vF *= Math.exp(-(CONFIG.drag + CONFIG.drift.drag * drift) * dt);
   if (vF < -CONFIG.reverseMax) vF = -CONFIG.reverseMax;
@@ -393,7 +494,8 @@ function stepCar(car, input, dt, world) {
   const speedFactor = Math.min(1, speed / CONFIG.maxSpeed);
   const gripMul = (car.onTrack ? 1 : CONFIG.offTrackGrip)
     * (1 - CONFIG.gripSpeedLoss * speedFactor)
-    * (1 - CONFIG.drift.gripLoss * drift);
+    * (1 - CONFIG.drift.gripLoss * drift)
+    * (airborne ? CONFIG.ramp.airGrip : 1);
   vLat *= Math.exp(-CONFIG.grip * gripMul * dt);
 
   // Hooking up out of a drift gives a small forward push.
@@ -402,7 +504,7 @@ function stepCar(car, input, dt, world) {
 
   car.vx = fx * vF - fy * vLat;
   car.vy = fy * vF + fx * vLat;
-  if (!car.onTrack) { const k = Math.exp(-CONFIG.offTrackDrag * dt); car.vx *= k; car.vy *= k; }
+  if (!car.onTrack && !airborne) { const k = Math.exp(-CONFIG.offTrackDrag * dt); car.vx *= k; car.vy *= k; }
 
   const maxSp = CONFIG.maxSpeed * (car.onTrack ? 1 : CONFIG.offTrackSpeedFactor);
   const sp = Math.hypot(car.vx, car.vy);
@@ -443,6 +545,54 @@ function stepCar(car, input, dt, world) {
   } else {
     car.onTrack = near.d <= world.halfWidth;
   }
+
+  updateCarHeight(car, dt, world);
+}
+
+// Vertical motion: ride up ramp surfaces, launch off the lip and fall under
+// gravity. Landing scrubs a little horizontal speed.
+function updateCarHeight(car, dt, world) {
+  if (car.h == null) car.h = 0;
+  if (car.vh == null) car.vh = 0;
+  const surface = rampSurfaceAt(world, car.x, car.y);
+  const groundH = surface ? surface.height : 0;
+
+  if (car.airborne) {
+    car.vh -= CONFIG.ramp.gravity * dt;
+    car.h += car.vh * dt;
+    if (car.h <= groundH) {
+      const impact = Math.max(0, -car.vh);
+      car.h = groundH;
+      car.vh = 0;
+      car.airborne = false;
+      const scrub = Math.min(
+        CONFIG.ramp.maxLandingScrub,
+        CONFIG.ramp.landingScrub + impact * CONFIG.ramp.landingScrubPerImpact
+      );
+      car.vx *= 1 - scrub;
+      car.vy *= 1 - scrub;
+    }
+    return;
+  }
+
+  if (surface) {
+    const rise = surface.height - car.h;
+    car.vh = Math.max(-CONFIG.ramp.maxLaunch, Math.min(CONFIG.ramp.maxLaunch, rise / Math.max(dt, 1e-6)));
+    car.h = surface.height;
+    return;
+  }
+
+  if (car.h > 0.01) {
+    // Just left the lip or the side of a ramp: go ballistic.
+    car.airborne = true;
+    car.vh = Math.max(0, Math.min(CONFIG.ramp.maxLaunch, car.vh * CONFIG.ramp.launchBoost));
+    car.h += car.vh * dt;
+    car.vh -= CONFIG.ramp.gravity * dt;
+    return;
+  }
+
+  car.h = 0;
+  car.vh = 0;
 }
 
 // ---------------- Race progress (pure) ----------------
@@ -655,6 +805,112 @@ function buildCheckpointGates(world) {
   return { group, gates, mats };
 }
 
+function buildRamps(world) {
+  const group = new THREE.Group();
+  const ramps = world.ramps || [];
+  if (!ramps.length) return group;
+
+  const topMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.78, metalness: 0.04, side: THREE.DoubleSide });
+  const sideMat = new THREE.MeshStandardMaterial({ color: 0x9a4f0e, roughness: 0.9, side: THREE.DoubleSide });
+  const endMat = new THREE.MeshStandardMaterial({ color: 0xc2610c, roughness: 0.85, side: THREE.DoubleSide });
+  const edgeMat = new THREE.MeshStandardMaterial({ color: 0xf5f0e6, roughness: 0.6, side: THREE.DoubleSide });
+  const pts = world.pts;
+
+  for (const ramp of ramps) {
+    const count = ramp.i1 - ramp.i0;
+
+    // Top surface: banded orange/gold sections with a white rail down each edge.
+    const topVerts = [], topCols = [], topIdx = [];
+    for (let i = ramp.i0; i < ramp.i1; i++) {
+      const a = pts[i], b = pts[i + 1];
+      const na = trackNormalAt(world, i), nb = trackNormalAt(world, i + 1);
+      const ha = ramp.height * ((world.cum[i] - ramp.startS) / ramp.length) + 0.04;
+      const hb = ramp.height * ((world.cum[i + 1] - ramp.startS) / ramp.length) + 0.04;
+      const base = topVerts.length / 3;
+      topVerts.push(
+        a[0] + na[0] * ramp.halfWidth, ha, a[1] + na[1] * ramp.halfWidth,
+        a[0] - na[0] * ramp.halfWidth, ha, a[1] - na[1] * ramp.halfWidth,
+        b[0] + nb[0] * ramp.halfWidth, hb, b[1] + nb[1] * ramp.halfWidth,
+        b[0] - nb[0] * ramp.halfWidth, hb, b[1] - nb[1] * ramp.halfWidth
+      );
+      const band = Math.floor((i - ramp.i0) / 2) % 2;
+      const col = band ? [0.98, 0.78, 0.32] : [0.86, 0.45, 0.10];
+      for (let k = 0; k < 4; k++) topCols.push(col[0], col[1], col[2]);
+      topIdx.push(base, base + 2, base + 1, base + 1, base + 2, base + 3);
+    }
+    const topGeo = new THREE.BufferGeometry();
+    topGeo.setAttribute('position', new THREE.Float32BufferAttribute(topVerts, 3));
+    topGeo.setAttribute('color', new THREE.Float32BufferAttribute(topCols, 3));
+    topGeo.setIndex(topIdx); topGeo.computeVertexNormals();
+    const top = new THREE.Mesh(topGeo, topMat);
+    top.receiveShadow = true;
+    group.add(top);
+
+    // Solid side walls from road level up to the surface.
+    for (const side of [-1, 1]) {
+      const sideVerts = [], sideIdx = [];
+      for (let i = ramp.i0; i <= ramp.i1; i++) {
+        const p = pts[i], n = trackNormalAt(world, i);
+        const h = ramp.height * ((world.cum[i] - ramp.startS) / ramp.length);
+        const ex = p[0] + n[0] * ramp.halfWidth * side;
+        const ez = p[1] + n[1] * ramp.halfWidth * side;
+        sideVerts.push(ex, 0.01, ez, ex, h, ez);
+      }
+      for (let j = 0; j < count; j++) {
+        const a = j * 2, b = j * 2 + 1, c = (j + 1) * 2, d = (j + 1) * 2 + 1;
+        sideIdx.push(a, b, c, b, d, c);
+      }
+      const sideGeo = new THREE.BufferGeometry();
+      sideGeo.setAttribute('position', new THREE.Float32BufferAttribute(sideVerts, 3));
+      sideGeo.setIndex(sideIdx); sideGeo.computeVertexNormals();
+      const sideMesh = new THREE.Mesh(sideGeo, sideMat);
+      sideMesh.castShadow = true;
+      group.add(sideMesh);
+    }
+
+    // Vertical face at the lip.
+    const lip = pts[ramp.i1], ln = trackNormalAt(world, ramp.i1);
+    const lipVerts = [
+      lip[0] + ln[0] * ramp.halfWidth, 0.01, lip[1] + ln[1] * ramp.halfWidth,
+      lip[0] - ln[0] * ramp.halfWidth, 0.01, lip[1] - ln[1] * ramp.halfWidth,
+      lip[0] + ln[0] * ramp.halfWidth, ramp.height, lip[1] + ln[1] * ramp.halfWidth,
+      lip[0] - ln[0] * ramp.halfWidth, ramp.height, lip[1] - ln[1] * ramp.halfWidth,
+    ];
+    const lipGeo = new THREE.BufferGeometry();
+    lipGeo.setAttribute('position', new THREE.Float32BufferAttribute(lipVerts, 3));
+    lipGeo.setIndex([0, 2, 1, 1, 2, 3]);
+    lipGeo.computeVertexNormals();
+    const lipMesh = new THREE.Mesh(lipGeo, endMat);
+    lipMesh.castShadow = true;
+    group.add(lipMesh);
+
+    // White edge rails along the top.
+    for (const side of [-1, 1]) {
+      const railVerts = [], railIdx = [];
+      const inner = ramp.halfWidth - 4;
+      for (let i = ramp.i0; i <= ramp.i1; i++) {
+        const p = pts[i], n = trackNormalAt(world, i);
+        const h = ramp.height * ((world.cum[i] - ramp.startS) / ramp.length) + 0.06;
+        for (const off of [inner, ramp.halfWidth]) {
+          railVerts.push(p[0] + n[0] * off * side, h, p[1] + n[1] * off * side);
+        }
+      }
+      for (let j = 0; j < count; j++) {
+        const a = j * 2, b = j * 2 + 1, c = (j + 1) * 2, d = (j + 1) * 2 + 1;
+        railIdx.push(a, c, b, b, c, d);
+      }
+      const railGeo = new THREE.BufferGeometry();
+      railGeo.setAttribute('position', new THREE.Float32BufferAttribute(railVerts, 3));
+      railGeo.setIndex(railIdx); railGeo.computeVertexNormals();
+      const railMesh = new THREE.Mesh(railGeo, edgeMat);
+      railMesh.receiveShadow = true;
+      group.add(railMesh);
+    }
+  }
+
+  return group;
+}
+
 // ---------------- 2D fallback rendering ----------------
 
 function buildTrackPath(world) {
@@ -722,6 +978,63 @@ function drawTrack2D(ctx, world, path) {
       ctx.lineTo(bx - dx * depth / 2 + nx * sq / 2, bz - dz * depth / 2 + nz * sq / 2);
       ctx.closePath();
       ctx.fill();
+    }
+  }
+}
+
+function drawRamps2D(ctx, world) {
+  const ramps = world.ramps || [];
+  if (!ramps.length) return;
+  const pts = world.pts;
+
+  for (const ramp of ramps) {
+    const step = 2;
+    // Banded orange/gold surface so ramps are obvious from above.
+    for (let i = ramp.i0; i < ramp.i1; i += step) {
+      const j = Math.min(ramp.i1, i + step);
+      const a = pts[i], b = pts[j];
+      const na = trackNormalAt(world, i), nb = trackNormalAt(world, j);
+      const band = Math.floor((i - ramp.i0) / step) % 2;
+      ctx.fillStyle = band ? 'rgba(255, 199, 84, 0.94)' : 'rgba(208, 92, 16, 0.94)';
+      ctx.beginPath();
+      ctx.moveTo(a[0] + na[0] * ramp.halfWidth, a[1] + na[1] * ramp.halfWidth);
+      ctx.lineTo(b[0] + nb[0] * ramp.halfWidth, b[1] + nb[1] * ramp.halfWidth);
+      ctx.lineTo(b[0] - nb[0] * ramp.halfWidth, b[1] - nb[1] * ramp.halfWidth);
+      ctx.lineTo(a[0] - na[0] * ramp.halfWidth, a[1] - na[1] * ramp.halfWidth);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // White rails down both edges, matching the 3D ramps.
+    for (const side of [-1, 1]) {
+      ctx.beginPath();
+      for (let i = ramp.i0; i <= ramp.i1; i++) {
+        const p = pts[i], n = trackNormalAt(world, i);
+        const off = ramp.halfWidth * side;
+        const px = p[0] + n[0] * off, pz = p[1] + n[1] * off;
+        if (i === ramp.i0) ctx.moveTo(px, pz); else ctx.lineTo(px, pz);
+      }
+      ctx.strokeStyle = '#f7f3e8';
+      ctx.lineWidth = 5;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+    }
+
+    // Chevrons at the base warn about the jump.
+    const p = pts[ramp.i0], n = trackNormalAt(world, ramp.i0);
+    const prev = pts[(ramp.i0 - 1 + world.N) % world.N];
+    let dx = p[0] - prev[0], dz = p[1] - prev[1];
+    const len = Math.hypot(dx, dz) || 1; dx /= len; dz /= len;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = 6;
+    ctx.lineCap = 'round';
+    for (let row = 0; row < 2; row++) {
+      const bx = p[0] - dx * (10 + row * 16), bz = p[1] - dz * (10 + row * 16);
+      ctx.beginPath();
+      ctx.moveTo(bx + n[0] * ramp.halfWidth * 0.55, bz + n[1] * ramp.halfWidth * 0.55);
+      ctx.lineTo(bx + dx * 8, bz + dz * 8);
+      ctx.lineTo(bx - n[0] * ramp.halfWidth * 0.55, bz - n[1] * ramp.halfWidth * 0.55);
+      ctx.stroke();
     }
   }
 }
@@ -848,9 +1161,11 @@ function drawHUD(ctx, W, H, state, phase) {
   hudText(ctx, String(speedKmh), W - pad - 14, H - pad - 70, 44, 'right');
   ctx.font = 'bold 14px system-ui, Arial, sans-serif'; ctx.fillStyle = '#fff'; ctx.textAlign = 'right'; ctx.fillText('km/h', W - pad - 14, H - pad - 22);
 
-  // Drift indicator: shows while the rear is loose and the car is actually sliding.
+  // Drift / airtime indicator: shows while the rear is loose or the car is airborne.
   const slip = Math.abs(state.car.slip || 0);
-  if ((state.car.drift || 0) > 0.2 && slip > 0.12 && speedKmh > 20) {
+  if (state.car.airborne) {
+    hudText(ctx, 'AIR', W - pad - 14, H - pad - 100, 20, 'right', '#7bd88f');
+  } else if ((state.car.drift || 0) > 0.2 && slip > 0.12 && speedKmh > 20) {
     hudText(ctx, 'DRIFT', W - pad - 14, H - pad - 100, 20, 'right', '#ffd166');
   }
   ctx.restore();
@@ -916,6 +1231,21 @@ function drawMinimap(ctx, W, H, state, phase) {
     ctx.setLineDash([3, 4]);
     ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.lineWidth = 1; ctx.stroke();
     ctx.setLineDash([]);
+  }
+
+  // Ramps: short orange overlays on the ribbon.
+  if (world.ramps && world.ramps.length) {
+    for (const ramp of world.ramps) {
+      ctx.beginPath();
+      for (let i = ramp.i0; i <= ramp.i1; i++) {
+        const px = toX(pts[i][0]), py = toY(pts[i][1]);
+        if (i === ramp.i0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = '#f0a03a';
+      ctx.lineWidth = Math.max(2, roadW * 0.8);
+      ctx.lineCap = 'round';
+      ctx.stroke();
+    }
   }
 
   // Start/finish line.
@@ -1232,6 +1562,8 @@ const HELP_SECTIONS = [
     heading: 'RACE TIPS',
     lines: [
       '\u2022 Brake before the corner, then accelerate out.',
+      '\u2022 Orange/gold ramps launch you into the air. Hit them straight and keep the throttle on for a longer jump.',
+      '\u2022 While airborne you have less steering, grip and throttle. Land straight; a harder landing scrubs more speed.',
       '\u2022 Use the full track width. Walls keep you in, but scraping them costs time.',
       '\u2022 Every race starts with a 3-2-1-GO countdown; the lap timer starts at GO.',
       '\u2022 The gold gate/line marks the next checkpoint; the HUD also shows lap, time, speed and DRIFT.',
@@ -1287,6 +1619,8 @@ function init() {
   const camera = new THREE.PerspectiveCamera(58, 1, 0.1, 4000);
   camera.up.set(0, 1, 0);
   let camYaw = 0;
+  let camH = CONFIG.cameraHeight;
+  let carPitch = 0;
   let camReady = false;
 
   // lighting
@@ -1306,17 +1640,19 @@ function init() {
   const carMesh = buildCarMesh(); scene.add(carMesh);
 
   // track state
-  let world, road, walls, checkpointGroup, checkpointGates = [], checkpointMats = null, trackPath2d, selectedTrack = 0;
+  let world, road, walls, rampGroup, checkpointGroup, checkpointGates = [], checkpointMats = null, trackPath2d, selectedTrack = 0;
   function loadTrack(idx) {
     selectedTrack = (idx + TRACKS.length) % TRACKS.length;
     const track = TRACKS[selectedTrack];
-    world = buildWorld(track.control, CONFIG.samplesPerSegment, CONFIG.trackWidth);
+    world = buildWorld(track.control, CONFIG.samplesPerSegment, CONFIG.trackWidth, track.ramps);
     trackPath2d = buildTrackPath(world);
     if (road) { scene.remove(road); road.geometry.dispose(); road.material.dispose(); }
     if (walls) { scene.remove(walls); disposeObject(walls); }
+    if (rampGroup) { scene.remove(rampGroup); disposeObject(rampGroup); }
     if (checkpointGroup) { scene.remove(checkpointGroup); disposeObject(checkpointGroup); }
     road = buildRoad(world); scene.add(road);
     walls = buildWalls(world); scene.add(walls);
+    rampGroup = buildRamps(world); scene.add(rampGroup);
     const cp = buildCheckpointGates(world);
     checkpointGroup = cp.group; checkpointGates = cp.gates; checkpointMats = cp.mats;
     scene.add(checkpointGroup);
@@ -1340,7 +1676,7 @@ function init() {
   // Fixed-timestep physics + render interpolation = smooth motion at any refresh rate.
   const PHYS_STEP = 1 / 120;
   let acc = 0;
-  let prev = { x: state.car.x, y: state.car.y, angle: state.car.angle };
+  let prev = { x: state.car.x, y: state.car.y, angle: state.car.angle, h: state.car.h || 0 };
 
   function resize() {
     W = window.innerWidth; H = window.innerHeight;
@@ -1371,8 +1707,10 @@ function init() {
 
   function resetSim() {
     acc = 0;
-    prev = { x: state.car.x, y: state.car.y, angle: state.car.angle };
+    prev = { x: state.car.x, y: state.car.y, angle: state.car.angle, h: state.car.h || 0 };
     camYaw = state.car.angle;
+    camH = CONFIG.cameraHeight;
+    carPitch = 0;
     camReady = false;
   }
 
@@ -1506,28 +1844,45 @@ function init() {
     const car = state.car;
     const ix = prev.x + (car.x - prev.x) * alpha;
     const iz = prev.y + (car.y - prev.y) * alpha;
+    const ih = prev.h + ((car.h || 0) - prev.h) * alpha;
     const ia = lerpAngle(prev.angle, car.angle, alpha);
 
-    carMesh.position.set(ix, 0, iz);
+    // Pitch the car up ramps and through the air so jumps read clearly in 3D.
+    const horizSpeed = Math.hypot(car.vx, car.vy);
+    let targetPitch = 0;
+    if (car.airborne) {
+      targetPitch = Math.atan2(car.vh, Math.max(30, horizSpeed)) * 0.6;
+    } else if (ih > 0.05) {
+      targetPitch = Math.atan2(car.vh, Math.max(20, horizSpeed));
+    }
+    targetPitch = Math.max(-0.38, Math.min(0.38, targetPitch));
+    carPitch += (targetPitch - carPitch) * (1 - Math.exp(-12 * dt));
+    carMesh.position.set(ix, ih, iz);
+    carMesh.rotation.order = 'YZX';
     carMesh.rotation.y = -ia;
+    carMesh.rotation.z = carPitch;
 
     // Chase camera: smooth the camera's own yaw instead of its world position, so
-    // the car stays centred and turns don't whip the view sideways.
+    // the car stays centred and turns don't whip the view sideways. The camera
+    // also rises with the car so ramps and jumps stay in frame.
+    const targetCamH = CONFIG.cameraHeight + ih * 0.8;
     if (!camReady) {
       camYaw = ia;
+      camH = targetCamH;
       camReady = true;
     } else {
       camYaw = lerpAngle(camYaw, ia, 1 - Math.exp(-CONFIG.cameraYawResponse * dt));
+      camH += (targetCamH - camH) * (1 - Math.exp(-CONFIG.cameraHeightResponse * dt));
     }
     const cfx = Math.cos(camYaw), cfz = Math.sin(camYaw);
     camera.position.set(
       ix - cfx * CONFIG.cameraBehind,
-      CONFIG.cameraHeight,
+      camH,
       iz - cfz * CONFIG.cameraBehind
     );
     camera.lookAt(
       ix + cfx * CONFIG.cameraLookAhead,
-      CONFIG.cameraLookHeight,
+      CONFIG.cameraLookHeight + ih * 0.9,
       iz + cfz * CONFIG.cameraLookAhead
     );
 
@@ -1581,6 +1936,7 @@ function init() {
     }
 
     drawTrack2D(ctx2d, world, trackPath2d);
+    drawRamps2D(ctx2d, world);
     drawCheckpoints2D(ctx2d, world, state.nextCp);
     drawCar2D(ctx2d, ix, iz, ia, car.onTrack);
     ctx2d.restore();
@@ -1634,7 +1990,7 @@ function init() {
       let steps = 0;
       while (acc >= PHYS_STEP && steps < 12) {
         // remember the pre-step pose for render interpolation
-        prev.x = state.car.x; prev.y = state.car.y; prev.angle = state.car.angle;
+        prev.x = state.car.x; prev.y = state.car.y; prev.angle = state.car.angle; prev.h = state.car.h || 0;
         state.now += PHYS_STEP;
         stepCar(state.car, keys, PHYS_STEP, world);
         const progress = updateProgress(state, state.car, world.checkpoints);

@@ -2,6 +2,22 @@
 
 All notable changes to HTML Racing.
 
+## [0.11.0] — 2026-12-06
+
+### Added
+- **Ramps and jumps** on every track, with two launch ramps per lap.
+  - 3D: solid wedge meshes with banded orange/gold surfaces, side walls, a lip face and white edge rails.
+  - 2D: striped ramp bands with white edge rails and chevrons at the base.
+  - The minimap marks ramp sections in orange.
+- **Airborne physics.** The car rides up the ramp surface, launches off the lip and falls under gravity.
+  - Reduced steering, grip and throttle while in the air; landing scrubs speed based on impact.
+  - The HUD shows `AIR` while the car is off the ground.
+- The chase camera rises smoothly with the car, and the car pitches up on ramps and through jumps.
+
+### Changed
+- Help guide now explains ramps, air control and landing.
+- In-game changelog updated to 0.11.0.
+
 ## [0.10.0] — 2026-12-06
 
 ### Added
