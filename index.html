@@ -136,47 +136,64 @@ const LAP_OPTIONS = [1, 3, 5, 7];
 // Closed-loop circuits. 2D control points -> 3D road (x, z). Add a track by pushing an object.
 const TRACKS = [
   {
-    id: 'circuit', name: 'Rounded Circuit',
+    id: 'speedway', name: 'Speedway',
+    width: 240,
     control: [
-      [   0, -560], [ 820, -520], [ 880,    0], [ 820,  520],
-      [   0,  560], [-820,  520], [-880,    0], [-820, -520],
+      [    0, -320], [  700, -320], [  940, -220], [ 1000,    0],
+      [  940,  220], [  700,  320], [    0,  320], [ -700,  320],
+      [ -940,  220], [-1000,    0], [ -940, -220], [ -700, -320],
     ],
     ramps: [
-      { start: 0.035, end: 0.105, height: 24 },
-      { start: 0.535, end: 0.605, height: 24 },
+      { start: 0.06, end: 0.13, height: 24 },
+      { start: 0.44, end: 0.51, height: 26 },
     ],
   },
   {
-    id: 'oval', name: 'Oval',
+    id: 'peanut', name: 'Peanut',
+    width: 200,
     control: [
-      [   0, -520], [ 680, -500], [ 900,    0], [ 680,  500],
-      [   0,  520], [-680,  500], [-900,    0], [-680, -500],
+      [    0,  495], [ -185,  521], [ -439,  554], [ -755,  503],
+      [-1030,  307], [-1140,    0], [-1030, -307], [ -755, -503],
+      [ -439, -554], [ -185, -521], [    0, -495], [  185, -521],
+      [  439, -554], [  755, -503], [ 1030, -307], [ 1140,    0],
+      [ 1030,  307], [  755,  503], [  439,  554], [  185,  521],
     ],
     ramps: [
-      { start: 0.04, end: 0.11, height: 22 },
-      { start: 0.54, end: 0.61, height: 26 },
+      { start: 0.03, end: 0.10, height: 22 },
+      { start: 0.53, end: 0.60, height: 24 },
     ],
   },
   {
-    id: 'stadium', name: 'Stadium',
+    id: 'serpentine', name: 'Serpentine',
+    width: 190,
     control: [
-      [   0, -420], [ 700, -400], [ 820,    0], [ 700,  400],
-      [   0,  420], [-700,  400], [-820,    0], [-700, -400],
+      [  760,    0], [  843,  226], [  797,  460], [  617,  617],
+      [  380,  658], [  167,  625], [    0,  600], [ -167,  625],
+      [ -380,  658], [ -617,  617], [ -797,  460], [ -843,  226],
+      [ -760,    0], [ -625, -167], [ -520, -300], [ -457, -457],
+      [ -380, -658], [ -226, -843], [    0, -920], [  226, -843],
+      [  380, -658], [  457, -457], [  520, -300], [  625, -167],
     ],
     ramps: [
-      { start: 0.035, end: 0.105, height: 22 },
-      { start: 0.535, end: 0.605, height: 22 },
+      { start: 0.16, end: 0.21, height: 18 },
+      { start: 0.51, end: 0.56, height: 20 },
+      { start: 0.83, end: 0.88, height: 22 },
     ],
   },
   {
-    id: 'diamond', name: 'Diamond',
+    id: 'city', name: 'City Circuit',
+    width: 170,
     control: [
-      [   0, -560], [ 640, -320], [ 800,    0], [ 640,  320],
-      [   0,  560], [-640,  320], [-800,    0], [-640, -320],
+      [    0,  560], [ -386,  547], [ -598,  509], [ -754,  444],
+      [ -863,  353], [ -928,  227], [ -950,    0], [ -928, -227],
+      [ -863, -353], [ -754, -444], [ -598, -509], [ -386, -547],
+      [    0, -560], [  386, -547], [  598, -509], [  754, -444],
+      [  863, -353], [  928, -227], [  950,    0], [  928,  227],
+      [  863,  353], [  754,  444], [  598,  509], [  386,  547],
     ],
     ramps: [
-      { start: 0.035, end: 0.105, height: 26 },
-      { start: 0.535, end: 0.605, height: 26 },
+      { start: 0.45, end: 0.52, height: 24 },
+      { start: 0.88, end: 0.95, height: 20 },
     ],
   },
 ];
@@ -184,6 +201,16 @@ const CONTROL_POINTS = TRACKS[0].control;
 
 // In-game changelog (C from the menu, pause menu, or while racing).
 const CHANGELOG = [
+  {
+    version: '0.12.0', date: '2026-12-06',
+    items: [
+      'New track line-up with four distinct layouts: Speedway, Peanut, Serpentine and City Circuit.',
+      'Speedway is a wide, fast oval with long straights; Peanut is a two-lobed dumbbell with tight waists.',
+      'Serpentine is a flowing three-lobed circuit with a concave kink and three smaller jumps; City Circuit is a tight rounded rectangle with flat sides.',
+      'Tracks now have their own road widths, from 240 on the Speedway down to 170 on the City Circuit.',
+      'Ramps are repositioned for each layout, and Serpentine gets a third jump. Best times start fresh for the new track IDs.',
+    ],
+  },
   {
     version: '0.11.1', date: '2026-12-06',
     items: [
@@ -933,28 +960,29 @@ function buildTrackPath(world) {
 function drawTrack2D(ctx, world, path) {
   const c = CONFIG.colors;
   const half = world.halfWidth;
+  const trackWidth = world.halfWidth * 2;
 
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
   // Barrier: dark shadow, white wall band with red/white dashes, then asphalt.
   ctx.strokeStyle = '#1a1e25';
-  ctx.lineWidth = CONFIG.trackWidth + 34;
+  ctx.lineWidth = trackWidth + 34;
   ctx.stroke(path);
 
   ctx.strokeStyle = '#eef2f8';
-  ctx.lineWidth = CONFIG.trackWidth + 20;
+  ctx.lineWidth = trackWidth + 20;
   ctx.stroke(path);
 
   ctx.save();
   ctx.setLineDash([42, 42]);
   ctx.strokeStyle = '#d62828';
-  ctx.lineWidth = CONFIG.trackWidth + 20;
+  ctx.lineWidth = trackWidth + 20;
   ctx.stroke(path);
   ctx.restore();
 
   ctx.strokeStyle = c.asphalt;
-  ctx.lineWidth = CONFIG.trackWidth;
+  ctx.lineWidth = trackWidth;
   ctx.stroke(path);
 
   ctx.save();
@@ -971,7 +999,7 @@ function drawTrack2D(ctx, world, path) {
   let dx = p1[0] - p0[0], dz = p1[1] - p0[1];
   const len = Math.hypot(dx, dz) || 1; dx /= len; dz /= len;
   const nx = -dz, nz = dx;
-  const squares = 8, sq = CONFIG.trackWidth / squares, depth = 18;
+  const squares = 8, sq = trackWidth / squares, depth = 18;
   for (let i = 0; i < squares; i++) {
     const off = -half + i * sq;
     for (let j = 0; j < 2; j++) {
@@ -1652,7 +1680,7 @@ function init() {
   function loadTrack(idx) {
     selectedTrack = (idx + TRACKS.length) % TRACKS.length;
     const track = TRACKS[selectedTrack];
-    world = buildWorld(track.control, CONFIG.samplesPerSegment, CONFIG.trackWidth, track.ramps);
+    world = buildWorld(track.control, CONFIG.samplesPerSegment, track.width || CONFIG.trackWidth, track.ramps);
     trackPath2d = buildTrackPath(world);
     if (road) { scene.remove(road); road.geometry.dispose(); road.material.dispose(); }
     if (walls) { scene.remove(walls); disposeObject(walls); }

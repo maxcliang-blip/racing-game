@@ -2,6 +2,20 @@
 
 All notable changes to HTML Racing.
 
+## [0.12.0] — 2026-12-06
+
+### Changed
+- **New track line-up** with four clearly different layouts instead of four rounded loops.
+  - **Speedway** — wide, fast oval with long straights and two big jumps.
+  - **Peanut** — two-lobed dumbbell with tight waists and sweeping lobes.
+  - **Serpentine** — flowing three-lobed circuit with a concave kink and three smaller jumps.
+  - **City Circuit** — tight rounded rectangle with flat sides and angular corners.
+- Tracks now have individual road widths: 240 (Speedway), 200 (Peanut), 190 (Serpentine), 170 (City Circuit).
+- Ramp positions and heights are tuned per layout.
+
+### Notes
+- Best times are stored per track ID; the new tracks start with fresh records.
+
 ## [0.11.1] — 2026-12-06
 
 ### Fixed
