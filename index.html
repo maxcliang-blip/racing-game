@@ -36,6 +36,7 @@
      Restart    : R
      Pause      : P / Esc  (pause menu: choose track, Enter starts)
      View       : V  (toggle 2D / 3D)
+     Mute       : M
      Changelog  : C  (Up/Down scroll, C/Esc close)
      Help       : H or ?  (controls & how to play)
    ============================================================ */
@@ -44,7 +45,7 @@
 const CONFIG = {
   trackWidth: 200,          // asphalt width, world units
   checkpointCount: 8,       // ordered checkpoints around the loop (0 = start/finish)
-  checkpointRadius: 0.85,   // * trackWidth
+  checkpointRadius: 0.85,   // fraction of the active track's width
   totalLaps: 3,
 
   carLength: 3.6,           // 3D car size, world units
@@ -601,6 +602,7 @@ function stepCar(car, input, dt, world) {
       const tx = -near.ny, ty = near.nx;
       // Only hard hits scrub tangential speed; gentle wall-following just slides.
       const impact = Math.max(0, Math.min(1, (vn - 80) / 180));
+      if (impact > 0.04) car.wallImpact = Math.max(car.wallImpact || 0, impact);
       const vt = (car.vx * tx + car.vy * ty) * (1 - CONFIG.wallFriction * impact);
       car.vx = tx * vt - near.nx * vn * CONFIG.wallBounce;
       car.vy = ty * vt - near.ny * vn * CONFIG.wallBounce;
@@ -638,6 +640,7 @@ function updateCarHeight(car, dt, world) {
     car.h += car.vh * dt;
     if (car.h <= groundH) {
       const impact = Math.max(0, -car.vh);
+      car.landImpact = Math.max(car.landImpact || 0, impact);
       car.h = groundH;
       car.vh = 0;
       car.airborne = false;
@@ -674,12 +677,15 @@ function updateCarHeight(car, dt, world) {
 // ---------------- Race progress (pure) ----------------
 
 function makeState(world) {
-  return { car: makeCar(world), nextCp: 1, laps: 0, lapTimes: [], bestLap: null, lapStart: 0, now: 0, finished: false, finishTime: null };
+  return { world, car: makeCar(world), nextCp: 1, laps: 0, lapTimes: [], bestLap: null, lapStart: 0, now: 0, finished: false, finishTime: null };
 }
 
 function updateProgress(state, car, checkpoints) {
   const target = checkpoints[state.nextCp];
-  const r = CONFIG.trackWidth * CONFIG.checkpointRadius;
+  // Tracks can override CONFIG.trackWidth, so the checkpoint radius has to use
+  // the active track's width rather than the global default.
+  const trackWidth = state.world ? state.world.halfWidth * 2 : CONFIG.trackWidth;
+  const r = trackWidth * CONFIG.checkpointRadius;
   if (Math.hypot(car.x - target[0], car.y - target[1]) < r) {
     if (state.nextCp === 0) {
       state.nextCp = 1; state.laps++;
@@ -691,10 +697,273 @@ function updateProgress(state, car, checkpoints) {
     } else {
       state.nextCp++;
       if (state.nextCp >= checkpoints.length) state.nextCp = 0;
+      return 'checkpoint';
     }
   }
   return null;
 }
+
+// ---------------- Audio (WebAudio, no assets) ----------------
+//
+// Everything is synthesized so the game stays a single HTML file. The context
+// is created lazily on the first user gesture (browsers block autoplay), and
+// every hook is a no-op when WebAudio is unavailable, which keeps the pure
+// physics tests and the Node smoke test working.
+
+const AudioFX = (() => {
+  let ctx = null;
+  let master = null;
+  let ready = false;
+  let muted = false;
+
+  let engineA = null, engineB = null, engineGain = null, engineFilter = null;
+  let tyreGain = null, tyreFilter = null;
+  let rumbleGain = null, rumbleFilter = null;
+  let noiseBuf = null;
+
+  let wasAirborne = false;
+  let lastWallAt = 0;
+
+  function AudioCtor() {
+    if (typeof window === 'undefined') return null;
+    return window.AudioContext || window.webkitAudioContext || null;
+  }
+
+  function makeNoise(seconds) {
+    const len = Math.max(1, Math.floor(ctx.sampleRate * seconds));
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    return buf;
+  }
+
+  function ensure() {
+    if (ready) return ctx;
+    const AC = AudioCtor();
+    if (!AC) return null;
+    try { ctx = new AC(); } catch (err) { return null; }
+
+    master = ctx.createGain();
+    master.gain.value = muted ? 0 : 0.5;
+    master.connect(ctx.destination);
+
+    // Engine: a detuned saw/square pair through a low-pass that opens with speed.
+    engineFilter = ctx.createBiquadFilter();
+    engineFilter.type = 'lowpass';
+    engineFilter.frequency.value = 500;
+    engineFilter.Q.value = 5;
+    engineGain = ctx.createGain();
+    engineGain.gain.value = 0;
+    engineFilter.connect(master);
+    engineGain.connect(engineFilter);
+
+    engineA = ctx.createOscillator();
+    engineA.type = 'sawtooth';
+    engineA.frequency.value = 55;
+    engineB = ctx.createOscillator();
+    engineB.type = 'square';
+    engineB.frequency.value = 28;
+    const subGain = ctx.createGain();
+    subGain.gain.value = 0.5;
+    engineA.connect(engineGain);
+    engineB.connect(subGain);
+    subGain.connect(engineGain);
+    engineA.start();
+    engineB.start();
+
+    noiseBuf = makeNoise(1.0);
+
+    // Tyre screech: looped noise through a band-pass, opened up by slide.
+    const tyreSrc = ctx.createBufferSource();
+    tyreSrc.buffer = noiseBuf;
+    tyreSrc.loop = true;
+    tyreFilter = ctx.createBiquadFilter();
+    tyreFilter.type = 'bandpass';
+    tyreFilter.frequency.value = 1900;
+    tyreFilter.Q.value = 1.3;
+    tyreGain = ctx.createGain();
+    tyreGain.gain.value = 0;
+    tyreSrc.connect(tyreFilter);
+    tyreFilter.connect(tyreGain);
+    tyreGain.connect(master);
+    tyreSrc.start();
+
+    // Grass rumble: low-passed noise while off the asphalt.
+    const rumbleSrc = ctx.createBufferSource();
+    rumbleSrc.buffer = noiseBuf;
+    rumbleSrc.loop = true;
+    rumbleSrc.playbackRate.value = 0.6;
+    rumbleFilter = ctx.createBiquadFilter();
+    rumbleFilter.type = 'lowpass';
+    rumbleFilter.frequency.value = 420;
+    rumbleGain = ctx.createGain();
+    rumbleGain.gain.value = 0;
+    rumbleSrc.connect(rumbleFilter);
+    rumbleFilter.connect(rumbleGain);
+    rumbleGain.connect(master);
+    rumbleSrc.start();
+
+    ready = true;
+    return ctx;
+  }
+
+  function resume() {
+    if (ctx && ctx.state === 'suspended') {
+      const p = ctx.resume();
+      if (p && p.catch) p.catch(() => {});
+    }
+  }
+
+  function setMuted(value) {
+    muted = !!value;
+    if (master && ctx) master.gain.setTargetAtTime(muted ? 0 : 0.5, ctx.currentTime, 0.02);
+  }
+
+  function toggleMute() {
+    ensure();
+    resume();
+    setMuted(!muted);
+    return muted;
+  }
+
+  function isMuted() { return muted; }
+
+  function tone(freq, dur, type, vol, delay, slideTo) {
+    if (!ensure()) return;
+    resume();
+    const t0 = ctx.currentTime + (delay || 0);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = type || 'sine';
+    osc.frequency.setValueAtTime(Math.max(20, freq), t0);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol || 0.1), t0 + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(gain);
+    gain.connect(master);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.06);
+  }
+
+  function noiseSweep(dur, from, to, vol, delay) {
+    if (!ensure() || !noiseBuf) return;
+    resume();
+    const t0 = ctx.currentTime + (delay || 0);
+    const src = ctx.createBufferSource();
+    src.buffer = noiseBuf;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.Q.value = 0.8;
+    filter.frequency.setValueAtTime(Math.max(20, from), t0);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(20, to), t0 + dur);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol), t0 + Math.min(0.03, dur * 0.3));
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(master);
+    src.start(t0);
+    src.stop(t0 + dur + 0.05);
+  }
+
+  function checkpoint() {
+    tone(880, 0.1, 'triangle', 0.11);
+    tone(1320, 0.16, 'triangle', 0.08, 0.07);
+  }
+
+  function lap() {
+    tone(660, 0.12, 'triangle', 0.11);
+    tone(880, 0.12, 'triangle', 0.11, 0.1);
+    tone(1180, 0.2, 'triangle', 0.11, 0.2);
+  }
+
+  function countdown(n) {
+    tone(n <= 1 ? 780 : 560, 0.13, 'square', 0.09);
+  }
+
+  function go() {
+    tone(880, 0.3, 'square', 0.1);
+    tone(1320, 0.36, 'triangle', 0.09, 0.02);
+  }
+
+  function finish() {
+    [660, 880, 1100, 1320].forEach((f, i) => tone(f, 0.3, 'triangle', 0.12, i * 0.12));
+  }
+
+  function jump() {
+    noiseSweep(0.38, 420, 2400, 0.11);
+  }
+
+  function land(impact) {
+    const amt = Math.min(1, Math.max(0, impact) / 140);
+    tone(110, 0.22, 'sine', 0.07 + amt * 0.14, 0, 46);
+    noiseSweep(0.18, 520, 120, 0.05 + amt * 0.1);
+  }
+
+  function wall(impact) {
+    const now = ctx.currentTime;
+    if (now - lastWallAt < 0.12) return;
+    lastWallAt = now;
+    const amt = Math.min(1, Math.max(0, impact));
+    tone(82, 0.15, 'sine', 0.05 + amt * 0.12, 0, 52);
+    noiseSweep(0.16, 300, 90, 0.04 + amt * 0.1);
+  }
+
+  function reset() {
+    wasAirborne = false;
+    lastWallAt = 0;
+    if (!ready) return;
+    const now = ctx.currentTime;
+    engineGain.gain.setTargetAtTime(0, now, 0.05);
+    tyreGain.gain.setTargetAtTime(0, now, 0.05);
+    rumbleGain.gain.setTargetAtTime(0, now, 0.05);
+  }
+
+  function update(dt, car, phase) {
+    if (!ready || !ctx || !car) return;
+    resume();
+
+    const now = ctx.currentTime;
+    const speed = Math.hypot(car.vx, car.vy);
+    const sn = Math.min(1, speed / CONFIG.maxSpeed);
+    const racing = phase === 'racing';
+    const active = racing || phase === 'finished';
+
+    // Engine note: idle burble in the countdown, load and pitch rise with speed.
+    const engineTarget = active ? 0.035 + sn * 0.08 : (phase === 'countdown' ? 0.02 : 0);
+    const rpm = 46 + sn * 150;
+    engineGain.gain.setTargetAtTime(engineTarget, now, 0.09);
+    engineA.frequency.setTargetAtTime(rpm, now, 0.07);
+    engineB.frequency.setTargetAtTime(rpm * 0.5, now, 0.07);
+    engineFilter.frequency.setTargetAtTime(360 + sn * 2300, now, 0.09);
+
+    // Tyre noise builds with slip angle and drift state, not just steering.
+    const slip = Math.abs(car.slip || 0);
+    const slide = Math.min(1, Math.max(0, (slip - 0.1) * 3.2) + (car.drift || 0) * 0.35);
+    const tyreTarget = racing && speed > 110 ? Math.min(0.14, slide * 0.15 * (0.4 + sn)) : 0;
+    tyreGain.gain.setTargetAtTime(tyreTarget, now, 0.06);
+    tyreFilter.frequency.setTargetAtTime(1500 + sn * 1100, now, 0.1);
+
+    const rumbleTarget = active && !car.onTrack && speed > 60 ? Math.min(0.12, 0.03 + sn * 0.12) : 0;
+    rumbleGain.gain.setTargetAtTime(rumbleTarget, now, 0.08);
+    rumbleFilter.frequency.setTargetAtTime(320 + sn * 260, now, 0.12);
+
+    if (car.airborne && !wasAirborne) jump();
+    if (!car.airborne && wasAirborne) land(car.landImpact || 0);
+    wasAirborne = !!car.airborne;
+
+    if (car.wallImpact > 0.04) wall(car.wallImpact);
+    car.wallImpact = 0;
+    car.landImpact = 0;
+  }
+
+  return {
+    ensure, resume, update, reset, toggleMute, isMuted,
+    checkpoint, lap, countdown, go, finish, jump, land, wall,
+  };
+})();
 
 // ---------------- Formatting ----------------
 
@@ -1683,6 +1952,7 @@ const HELP_SECTIONS = [
       '\u2022 Lap count: L in the menu (1 / 3 / 5 / 7)',
       '\u2022 Pause / resume: P / Esc',
       '\u2022 Restart race: R',
+      '\u2022 Mute / unmute sound: M',
       '\u2022 Changelog: C',
       '\u2022 This help: H or ?',
     ],
@@ -1823,6 +2093,7 @@ function init() {
   let state = makeState(world); state.world = world;
   let bests = loadBests();
   let countdownT = 0;
+  let countdownBeep = 0;
   let goFlash = 0;
   let pausedFrom = 'racing';
   let restartOnResume = false;
@@ -1873,13 +2144,13 @@ function init() {
   function restart() {
     loadTrack(selectedTrack);
     state = makeState(world); state.world = world; state.lapStart = 0; state.now = 0;
-    clearKeys(); resetSim();
-    countdownT = 3; goFlash = 0; pausedFrom = 'racing'; restartOnResume = false; phase = 'countdown';
+    clearKeys(); resetSim(); AudioFX.reset();
+    countdownT = 3; countdownBeep = 0; goFlash = 0; pausedFrom = 'racing'; restartOnResume = false; phase = 'countdown';
   }
   function selectTrack(idx) {
     if (phase !== 'menu' && phase !== 'paused') return;
     loadTrack(idx); state = makeState(world); state.world = world; state.lapStart = 0; state.now = 0;
-    resetSim(); clearKeys();
+    resetSim(); clearKeys(); AudioFX.reset();
     if (phase === 'paused') restartOnResume = true;
   }
 
@@ -1912,6 +2183,12 @@ function init() {
   }
 
   window.addEventListener('keydown', (e) => {
+    // Browsers only allow audio after a user gesture, so start it on first input.
+    AudioFX.ensure(); AudioFX.resume();
+    if (e.key === 'm' || e.key === 'M') {
+      e.preventDefault(); AudioFX.toggleMute(); return;
+    }
+
     // Info overlays capture scrolling and close keys first.
     if (helpOpen) {
       if (e.key === 'h' || e.key === 'H' || e.key === '?' || e.key === 'Escape' || e.key === 'Enter') {
@@ -1994,6 +2271,7 @@ function init() {
   });
   window.addEventListener('keyup', (e) => { if (keyMap[e.key]) { keys[keyMap[e.key]] = false; e.preventDefault(); } });
   window.addEventListener('blur', clearKeys);
+  window.addEventListener('pointerdown', () => { AudioFX.ensure(); AudioFX.resume(); });
 
   // 3D view
   function render3D(alpha, dt) {
@@ -2113,6 +2391,7 @@ function init() {
     hud.clearRect(0, 0, W, H);
     drawHUD(hud, W, H, state, phase);
     hudText(hud, viewMode.toUpperCase(), W - 30, 50, 12, 'right', '#9fb3c8');
+    if (AudioFX.isMuted()) hudText(hud, 'MUTED', W - 30, 66, 12, 'right', '#ff8a8a');
     drawMinimap(hud, W, H, state, phase);
 
     if (viewMode === '3d' && phase === 'racing' && !changelogOpen && !helpOpen) {
@@ -2137,12 +2416,15 @@ function init() {
 
     if (phase === 'countdown' && !changelogOpen && !helpOpen) {
       countdownT -= dt;
+      const n = Math.max(1, Math.ceil(countdownT));
+      if (n !== countdownBeep) { countdownBeep = n; AudioFX.countdown(n); }
       if (countdownT <= 0) {
         countdownT = 0;
         phase = 'racing';
         goFlash = 0.8;
         acc = 0;
         resetSim();
+        AudioFX.go();
       }
     } else if (phase === 'racing' && goFlash > 0 && !changelogOpen && !helpOpen) {
       goFlash = Math.max(0, goFlash - dt);
@@ -2157,11 +2439,13 @@ function init() {
         state.now += PHYS_STEP;
         stepCar(state.car, keys, PHYS_STEP, world);
         const progress = updateProgress(state, state.car, world.checkpoints);
-        if (progress === 'lap') recordBests();
+        if (progress === 'lap') { recordBests(); if (state.laps < CONFIG.totalLaps) AudioFX.lap(); }
+        else if (progress === 'checkpoint') AudioFX.checkpoint();
         acc -= PHYS_STEP; steps++;
         if (!state.finished && state.laps >= CONFIG.totalLaps) {
           state.finished = true; state.finishTime = state.now;
           recordBests();
+          AudioFX.finish();
           phase = 'finished'; break;
         }
       }
@@ -2169,6 +2453,8 @@ function init() {
     } else {
       acc = 0; // don't carry time across pause/menu/overlays
     }
+
+    AudioFX.update(dt, state.car, (helpOpen || changelogOpen) ? 'paused' : phase);
 
     const alpha = (phase === 'racing' && !changelogOpen && !helpOpen) ? Math.min(1, acc / PHYS_STEP) : 1;
     render(alpha, dt);
@@ -2187,7 +2473,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     CONFIG, TRACKS, CONTROL_POINTS, CHANGELOG, LAP_OPTIONS,
     catmullRom, buildTrackPoints, pointSegDist, buildWorld, distToTrack, nearestTrack,
-    makeCar, stepCar, makeState, updateProgress, fmtTime, wrapAngle,
+    makeCar, stepCar, makeState, updateProgress, fmtTime, wrapAngle, AudioFX,
     loadBests, saveBests, bestTotalFor, updateBestEntry,
   };
 }
