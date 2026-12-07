@@ -2,6 +2,27 @@
 
 All notable changes to HTML Racing.
 
+## [0.14.0] — 2026-12-07
+
+### Added
+- **Synthesized audio**, generated with WebAudio so the game stays a single HTML file:
+  - Engine note rises in pitch and volume with speed, with an idle burble in the countdown.
+  - Tyre screech builds with slip angle and drift, plus a low rumble when off the asphalt.
+  - Ramp launch whoosh, landing thud (scaled by impact), and wall-hit thump.
+  - Checkpoint chime, lap jingle, 3-2-1 countdown beeps, GO tone and a finish fanfare.
+- **M** mutes/unmutes all sound; a `MUTED` indicator appears in the HUD while muted.
+
+### Fixed
+- Checkpoint detection now uses the active track's own width instead of the global 200-unit default, matching the 240/200/190/170 road widths.
+
+## [0.13.0] — 2026-12-07
+
+### Added
+- **Per-track visual identity** for all four circuits.
+  - Each track has its own sky/fog, grass, asphalt, barrier, rail and 2D canvas palette.
+  - Speedway gains grandstands, Peanut and Serpentine get trees and rocks, and City Circuit gets lit buildings.
+  - Themes apply to both the 3D scene and the 2D top-down view.
+
 ## [0.12.0] — 2026-12-06
 
 ### Changed
