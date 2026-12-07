@@ -197,10 +197,51 @@ const TRACKS = [
     ],
   },
 ];
+
+// Per-track visual identity. Each track gets its own sky/fog, ground,
+// asphalt, barrier, rail and 2D canvas palette, plus a scene-prop theme,
+// so the four layouts feel distinct beyond just their shape. Gameplay and
+// physics are untouched — CONFIG.trackWidth etc. still come from TRACKS.
+const TRACK_THEMES = {
+  speedway: {
+    sky: 0x87b8e8, ground: 0x3a7d44, groundDark: 0x2f6b39,
+    asphalt: 0x3a3f47, border: 0xf2f2f2, line: 0xe8e8e8,
+    wall: 0xe9eef5, rail: 0xd62828, propKind: 'grandstands',
+  },
+  peanut: {
+    sky: 0x7aa0c7, ground: 0x4a6741, groundDark: 0x374f33,
+    asphalt: 0x444a52, border: 0xdde5ee, line: 0xc9d2dc,
+    wall: 0xc9d2dc, rail: 0x8a6d3b, propKind: 'trees',
+  },
+  serpentine: {
+    sky: 0x6b8cae, ground: 0x3c5244, groundDark: 0x2b3e32,
+    asphalt: 0x3c424a, border: 0xb9c8d4, line: 0x9fb0bd,
+    wall: 0xb9c8d4, rail: 0x4a6fa5, propKind: 'rocks',
+  },
+  city: {
+    sky: 0x5a6b7c, ground: 0x2d3a3e, groundDark: 0x1e282c,
+    asphalt: 0x2e343a, border: 0xeef3f7, line: 0xc9d6e0,
+    wall: 0x9fb0c0, rail: 0xf1c40f, propKind: 'buildings',
+  },
+};
+
 const CONTROL_POINTS = TRACKS[0].control;
+
+// Look up the active track's theme by id.
+function trackTheme(id) {
+  return TRACK_THEMES[id] || TRACK_THEMES.speedway;
+}
 
 // In-game changelog (C from the menu, pause menu, or while racing).
 const CHANGELOG = [
+  {
+    version: '0.13.0', date: '2026-12-07',
+    items: [
+      'Per-track visual identity: each track now has its own sky/fog, grass, asphalt, barrier and 2D palette.',
+      'Speedway gets grandstands, Peanut and Serpentine get trees and rocks, City Circuit gets lit buildings.',
+      'Track themes are applied to both the 3D scene and the 2D top-down view.',
+    ],
+  },
   {
     version: '0.12.0', date: '2026-12-06',
     items: [
@@ -718,7 +759,7 @@ function updateBestEntry(entry, lap, total, laps) {
 
 // ---------------- 3D scene ----------------
 
-function buildRoad(world) {
+function buildRoad(world, asphaltColor) {
   // Build a closed road ribbon on y=0.01: two edges per sample, x,z from 2D pts.
   const half = world.halfWidth; const N = world.N; const pts = world.pts;
   const verts = []; const uvs = []; const indices = [];
@@ -741,19 +782,19 @@ function buildRoad(world) {
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geo.setIndex(indices);
   geo.computeVertexNormals();
-  const mat = new THREE.MeshStandardMaterial({ color: 0x3a3f47, roughness: 0.95, metalness: 0.0, side: THREE.DoubleSide });
+  const mat = new THREE.MeshStandardMaterial({ color: asphaltColor, roughness: 0.95, metalness: 0.0, side: THREE.DoubleSide });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.receiveShadow = true;
   return mesh;
 }
 
-function buildWalls(world) {
+function buildWalls(world, wallColor, railColor) {
   // Vertical barrier ribbons along both road edges, plus a red top rail.
   const group = new THREE.Group();
   const half = world.halfWidth, N = world.N, pts = world.pts;
   const wallH = CONFIG.wallHeight, railH = 0.35;
-  const wallMat = new THREE.MeshStandardMaterial({ color: 0xe9eef5, roughness: 0.85, metalness: 0.05, side: THREE.DoubleSide });
-  const railMat = new THREE.MeshStandardMaterial({ color: 0xd62828, roughness: 0.6, metalness: 0.05, side: THREE.DoubleSide });
+  const wallMat = new THREE.MeshStandardMaterial({ color: wallColor, roughness: 0.85, metalness: 0.05, side: THREE.DoubleSide });
+  const railMat = new THREE.MeshStandardMaterial({ color: railColor, roughness: 0.6, metalness: 0.05, side: THREE.DoubleSide });
 
   for (const side of [1, -1]) {
     const wallVerts = [], railVerts = [], idx = [];
@@ -782,6 +823,67 @@ function buildWalls(world) {
     };
     addRibbon(wallVerts, wallMat);
     addRibbon(railVerts, railMat);
+  }
+  return group;
+}
+
+// Scene props placed along the outside of the track, one theme per track.
+// Purely visual — no collision or gameplay effect.
+function buildProps(world, propKind) {
+  const group = new THREE.Group();
+  const pts = world.pts;
+  const N = world.N;
+  const half = world.halfWidth;
+  const pad = half + 16;
+  const stride = 30;
+  const postMat = new THREE.MeshStandardMaterial({ color: 0x8b9aa8, roughness: 0.8 });
+  const seatMat = new THREE.MeshStandardMaterial({ color: 0xd62828, roughness: 0.9 });
+  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4a3728, roughness: 0.9 });
+  const leafMat = new THREE.MeshStandardMaterial({ color: 0x3a7d44, roughness: 1 });
+  const rockMat = new THREE.MeshStandardMaterial({ color: 0x8a93a0, roughness: 1 });
+  const buildingMat = new THREE.MeshStandardMaterial({ color: 0xb9c4d0, roughness: 0.7 });
+  const glowMat = new THREE.MeshStandardMaterial({ color: 0xffd166, emissive: 0xffd166, emissiveIntensity: 0.6, roughness: 0.4 });
+
+  for (let i = 0; i < N; i += stride) {
+    const p = pts[i];
+    const prev = pts[(i - 1 + N) % N]; const next = pts[(i + 1) % N];
+    let dx = next[0] - prev[0], dz = next[1] - prev[1];
+    const len = Math.hypot(dx, dz) || 1; dx /= len; dz /= len;
+    const nx = -dz, nz = dx; // outward normal
+    const side = (i / stride) % 2 === 0 ? 1 : -1;
+    const ox = p[0] + nx * pad * side;
+    const oz = p[1] + nz * pad * side;
+
+    if (propKind === 'grandstands') {
+      const tiers = 4;
+      for (let t = 0; t < tiers; t++) {
+        const tier = new THREE.Mesh(new THREE.BoxGeometry(22, 1.4 + t * 0.6, 10), t % 2 === 0 ? postMat : seatMat);
+        tier.position.set(ox, 0.7 + t * 1.4, oz + (t % 2 === 0 ? 0 : -5));
+        tier.castShadow = true; tier.receiveShadow = true; group.add(tier);
+      }
+    } else if (propKind === 'trees') {
+      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.7, 0.9, 3, 8), trunkMat);
+      trunk.position.set(ox, 1.5, oz); trunk.castShadow = true; group.add(trunk);
+      const leaves = new THREE.Mesh(new THREE.ConeGeometry(2.2, 4.5, 8), leafMat);
+      leaves.position.set(ox, 4.6, oz); leaves.castShadow = true; group.add(leaves);
+    } else if (propKind === 'rocks') {
+      const r1 = new THREE.Mesh(new THREE.BoxGeometry(2, 1.4, 2), rockMat);
+      r1.position.set(ox, 0.7, oz); r1.castShadow = true; r1.receiveShadow = true; group.add(r1);
+      const r2 = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.1, 1.6), rockMat);
+      r2.position.set(ox + 1.6, 0.55, oz + 1.2); r2.castShadow = true; r2.receiveShadow = true; group.add(r2);
+      const r3 = new THREE.Mesh(new THREE.BoxGeometry(1.6, 1.3, 1.2), rockMat);
+      r3.position.set(ox - 1.4, 0.65, oz - 1.4); r3.castShadow = true; r3.receiveShadow = true; group.add(r3);
+    } else if (propKind === 'buildings') {
+      const h = 12 + Math.random() * 28;
+      const w = 7 + Math.random() * 6;
+      const d = 7 + Math.random() * 6;
+      const building = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), buildingMat);
+      building.position.set(ox, h / 2, oz);
+      building.castShadow = true; building.receiveShadow = true; group.add(building);
+      const win = new THREE.Mesh(new THREE.BoxGeometry(w * 0.5, 0.6, 0.2), glowMat);
+      win.position.set(ox, h * 0.55, oz + d / 2 + 0.11);
+      win.castShadow = true; group.add(win);
+    }
   }
   return group;
 }
@@ -1673,22 +1775,40 @@ function init() {
   const ground = new THREE.Mesh(new THREE.PlaneGeometry(8000, 8000), new THREE.MeshStandardMaterial({ color: 0x3a7d44, roughness: 1 }));
   ground.rotation.x = -Math.PI / 2; ground.position.y = -0.06; ground.receiveShadow = true; scene.add(ground);
 
+  // Apply a track's theme to the 3D sky/fog/ground and the 2D canvas palette.
+  // Called from loadTrack() so the view recolors when the track changes.
+  function applyTheme(theme) {
+    renderer.setClearColor(theme.sky, 1);
+    scene.background = new THREE.Color(theme.sky);
+    scene.fog.color.set(theme.sky);
+    ground.material.color.set(theme.ground);
+    CONFIG.colors.grass = theme.ground;
+    CONFIG.colors.grassDark = theme.groundDark;
+    CONFIG.colors.asphalt = theme.asphalt;
+    CONFIG.colors.border = theme.border;
+    CONFIG.colors.line = theme.line;
+  }
+
   const carMesh = buildCarMesh(); scene.add(carMesh);
 
   // track state
-  let world, road, walls, rampGroup, checkpointGroup, checkpointGates = [], checkpointMats = null, trackPath2d, selectedTrack = 0;
+  let world, road, walls, rampGroup, props, checkpointGroup, checkpointGates = [], checkpointMats = null, trackPath2d, selectedTrack = 0;
   function loadTrack(idx) {
     selectedTrack = (idx + TRACKS.length) % TRACKS.length;
     const track = TRACKS[selectedTrack];
+    const theme = trackTheme(track.id);
+    applyTheme(theme);
     world = buildWorld(track.control, CONFIG.samplesPerSegment, track.width || CONFIG.trackWidth, track.ramps);
     trackPath2d = buildTrackPath(world);
     if (road) { scene.remove(road); road.geometry.dispose(); road.material.dispose(); }
     if (walls) { scene.remove(walls); disposeObject(walls); }
     if (rampGroup) { scene.remove(rampGroup); disposeObject(rampGroup); }
+    if (props) { scene.remove(props); disposeObject(props); }
     if (checkpointGroup) { scene.remove(checkpointGroup); disposeObject(checkpointGroup); }
-    road = buildRoad(world); scene.add(road);
-    walls = buildWalls(world); scene.add(walls);
+    road = buildRoad(world, theme.asphalt); scene.add(road);
+    walls = buildWalls(world, theme.wall, theme.rail); scene.add(walls);
     rampGroup = buildRamps(world); scene.add(rampGroup);
+    props = buildProps(world, theme.propKind); scene.add(props);
     const cp = buildCheckpointGates(world);
     checkpointGroup = cp.group; checkpointGates = cp.gates; checkpointMats = cp.mats;
     scene.add(checkpointGroup);
